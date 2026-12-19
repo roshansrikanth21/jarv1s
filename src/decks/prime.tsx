@@ -21,10 +21,29 @@ const CoreOrb3D = lazy(() =>
 /* ── types (mirrors api.py payloads) ─────────────────────── */
 type Task = {
   id: number;
+  tid?: string;
   t: string;
   eta?: string;
   status: "queued" | "active" | "done";
+  state?: "created" | "queued" | "running" | "waiting" | "completed" | "failed" | "cancelled";
+  error?: string;
   at?: string;
+};
+type Goal = {
+  gid?: string;
+  title: string;
+  deadline?: string;
+  priority?: "low" | "normal" | "high";
+  status?: "active" | "done" | "cancelled";
+  progress?: number;
+};
+type Reminder = {
+  id?: string;
+  next_run?: string;
+  status?: string;
+  when?: string;
+  message?: string;
+  recurrence?: string;
 };
 type ToolInfo = { name: string; description: string };
 type AgentTrace = {
@@ -88,6 +107,8 @@ type AgentStatus = {
   local?: { enabled: boolean; fast: string; deep: string };
   tools?: ToolInfo[];
   tasks?: Task[];
+  goals?: Goal[];
+  reminders?: Reminder[];
   trace?: AgentTrace[];
   sys?: { cpu: number; ram: number; disk: number; disk_free_gb?: number; jarvis_rss_mb?: number };
 };
@@ -263,7 +284,7 @@ export default function PrimeDeck() {
   const [rungs, setRungs] = useState<Rung[]>([]);
   const [models, setModels] = useState<ModelsData | null>(null);
   const [pulls, setPulls] = useState<Record<string, { status: string; pct: number }>>({});
-  const [bench, setBench] = useState<Record<string, { tok?: number; status: string }>>({});
+  const [bench, setBench] = useState<Record<string, { tok?: number; status: string; error?: string }>>({});
   const [customModel, setCustomModel] = useState("");
   const [mems, setMems] = useState<MemItem[]>([]);
   const [sleepMsg, setSleepMsg] = useState<string | null>(null);
@@ -466,6 +487,13 @@ export default function PrimeDeck() {
           case "tasks":
             if (Array.isArray(d.tasks)) setStatus((p) => ({ ...p, tasks: d.tasks as Task[] }));
             break;
+          case "goals":
+            if (Array.isArray(d.goals)) setStatus((p) => ({ ...p, goals: d.goals as Goal[] }));
+            break;
+          case "reminders":
+            if (Array.isArray(d.reminders))
+              setStatus((p) => ({ ...p, reminders: d.reminders as Reminder[] }));
+            break;
           case "model_pull": {
             const m = String(d.model ?? "");
             setPulls((p) => ({
@@ -480,14 +508,17 @@ export default function PrimeDeck() {
             break;
           }
           case "model_bench":
-            if (d.model)
+            if (d.model) {
+              if (d.status === "error" && d.error) push({ kind: "system", text: String(d.error) });
               setBench((b) => ({
                 ...b,
                 [String(d.model)]: {
                   tok: typeof d.tok_per_sec === "number" ? d.tok_per_sec : undefined,
                   status: String(d.status ?? ""),
+                  error: d.status === "error" ? String(d.error ?? "Benchmark failed.") : undefined,
                 },
               }));
+            }
             break;
           case "model_delete":
           case "local_model_set":
@@ -639,6 +670,21 @@ export default function PrimeDeck() {
   const tasks = status.tasks ?? [];
   const activeTasks = tasks.filter((t) => t.status === "active");
   const queuedTasks = tasks.filter((t) => t.status === "queued");
+  const activeGoals = (status.goals ?? []).filter((g) => (g.status ?? "active") === "active");
+  const reminders = (status.reminders ?? []).filter((r) => r && (r.message || r.next_run));
+  const fmtDeadline = (iso?: string) => {
+    if (!iso) return "";
+    const d = new Date(iso);
+    return isNaN(d.getTime())
+      ? iso
+      : d.toLocaleString([], {
+          weekday: "short",
+          month: "short",
+          day: "numeric",
+          hour: "numeric",
+          minute: "2-digit",
+        });
+  };
   const doneTasks = tasks
     .filter((t) => t.status === "done")
     .slice(-5)
@@ -1221,6 +1267,11 @@ export default function PrimeDeck() {
                                   {b?.status === "running" && (
                                     <span className="pr-badge">benching…</span>
                                   )}
+                                  {b?.status === "error" && (
+                                    <span className="pr-badge pr-badge--warn" title={b.error}>
+                                      bench failed
+                                    </span>
+                                  )}
                                   {b?.tok != null && (
                                     <span className="pr-badge pr-badge--good">
                                       {b.tok.toFixed(1)} tok/s
@@ -1247,11 +1298,19 @@ export default function PrimeDeck() {
                                     </button>
                                     <button
                                       className="pr-btn"
+                                      disabled={inst.runnable === false || b?.status === "running"}
+                                      title={inst.runnable === false ? (inst.block_reason ?? "Not enough free RAM") : b?.error}
                                       onClick={() =>
                                         sendAction("benchmark_model", { model: inst.name })
                                       }
                                     >
-                                      bench
+                                      {b?.status === "running"
+                                        ? "benching…"
+                                        : b?.status === "error"
+                                          ? "retry bench"
+                                          : b?.tok != null
+                                            ? `${b.tok.toFixed(1)} tok/s`
+                                            : "bench"}
                                     </button>
                                     <button
                                       className="pr-btn pr-btn--danger"
@@ -1329,9 +1388,17 @@ export default function PrimeDeck() {
                                 </button>
                                 <button
                                   className="pr-btn"
+                                  disabled={m.runnable === false || b?.status === "running"}
+                                  title={m.runnable === false ? (m.block_reason ?? "Not enough free RAM") : b?.error}
                                   onClick={() => sendAction("benchmark_model", { model: m.name })}
                                 >
-                                  bench
+                                  {b?.status === "running"
+                                    ? "benching…"
+                                    : b?.status === "error"
+                                      ? "retry bench"
+                                      : b?.tok != null
+                                        ? `${b.tok.toFixed(1)} tok/s`
+                                        : "bench"}
                                 </button>
                                 <button
                                   className="pr-btn pr-btn--danger"
@@ -1473,7 +1540,8 @@ export default function PrimeDeck() {
                     <div>
                       <div className="pr-task-label">{t.t}</div>
                       <div className="pr-task-meta">
-                        {t.status}
+                        {t.tid ? `${t.tid} · ` : ""}
+                        {t.state ?? t.status}
                         {t.eta ? ` · ${t.eta}` : ""}
                       </div>
                     </div>
@@ -1484,9 +1552,64 @@ export default function PrimeDeck() {
                     <span className="pr-task-dot" />
                     <div>
                       <div className="pr-task-label">{t.t}</div>
+                      <div className="pr-task-meta">
+                        {t.tid ? `${t.tid} · ` : ""}
+                        {t.state ?? "done"}
+                        {t.state === "failed" && t.error ? ` — ${t.error}` : ""}
+                      </div>
                     </div>
                   </div>
                 ))}
+
+                <div className="pr-sec">
+                  <span className="pr-lab">goals</span>
+                </div>
+                {activeGoals.length === 0 && (
+                  <div className="pr-empty">No goals yet. Say "I need to finish X by Friday".</div>
+                )}
+                {activeGoals.map((g) => (
+                  <div
+                    key={g.gid ?? g.title}
+                    className={`pr-card pr-task ${g.priority === "high" ? "pr-task--active" : ""}`}
+                  >
+                    <span className="pr-task-dot" />
+                    <div>
+                      <div className="pr-task-label">{g.title}</div>
+                      <div className="pr-task-meta">
+                        {g.gid ? `${g.gid} · ` : ""}
+                        {g.deadline ? `due ${fmtDeadline(g.deadline)}` : "no deadline"}
+                        {g.progress ? ` · ${g.progress}%` : ""}
+                        {g.priority === "high" ? " · high" : ""}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+
+                <div className="pr-sec">
+                  <span className="pr-lab">reminders</span>
+                </div>
+                {reminders.length === 0 && (
+                  <div className="pr-empty">No reminders set. Say "remind me at 7pm to…".</div>
+                )}
+                {reminders.map((r, i) => (
+                  <div key={r.id ?? i} className="pr-card pr-task">
+                    <span className="pr-task-dot" />
+                    <div>
+                      <div className="pr-task-label">{r.message || "Reminder"}</div>
+                      <div className="pr-task-meta">
+                        {r.when
+                          ? fmtDeadline(r.when)
+                          : r.next_run && r.next_run !== "N/A"
+                            ? r.next_run
+                            : "scheduled"}
+                        {r.recurrence && r.recurrence !== "once"
+                          ? ` · ${r.recurrence.replace("weekly:", "every ")}`
+                          : ""}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+
                 <div className="pr-sec">
                   <span className="pr-lab">recent tool activity</span>
                 </div>

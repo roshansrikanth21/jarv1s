@@ -63,14 +63,14 @@ export function useJarvisSocket(greeting = "JARVIS online."): JarvisSocket {
 
   const wsRef = useRef<WebSocket | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  // Streamed-TTS queue: a reply arrives as one or more `tts_audio` chunks sharing a
-  // `tts_seq`; we play them back-to-back and only end the turn (tts_end) after the
-  // chunk flagged `final`. Lets the backend start sending the first sentence while it
-  // is still synthesizing the rest, so speech starts sooner.
-  const ttsQueueRef = useRef<string[]>([]);        // pending object URLs for the active seq
-  const ttsSeqRef = useRef<number | null>(null);   // seq currently playing/queued
-  const ttsFinalRef = useRef(false);               // last chunk of this seq has arrived
-  const ttsStartedRef = useRef(false);             // tts_start already sent for this seq
+  // TTS now arrives sentence-by-sentence so playback starts on the first sentence. Chunks of
+  // one utterance play gaplessly from this queue; a new utterance (seq 0) or tts_stop clears
+  // it. `ttsFinalRef` marks that the last chunk has arrived, so we only report the turn done
+  // (tts_end, speaking=false) once the queue has fully drained.
+  const ttsQueueRef = useRef<string[]>([]);
+  const ttsPlayingRef = useRef(false);
+  const ttsFinalRef = useRef(false);
+  const ttsStartSentRef = useRef(false);
   const addRef = useRef<(r: Role, t: string) => void>(null!);
   const connRef = useRef<() => void>(null!);
   const tapsRef = useRef<Set<(msg: Record<string, unknown>) => void>>(new Set());
@@ -124,8 +124,11 @@ export function useJarvisSocket(greeting = "JARVIS online."): JarvisSocket {
     }
   }, []);
 
-  const wsUrl = () =>
-    `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}/ws`;
+  const wsUrl = () => {
+    const scheme = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const client = window.electronAPI ? "desktop" : "web";
+    return `${scheme}//${window.location.host}/ws?client=${client}`;
+  };
 
   const scheduleReconnect = useCallback((reason: string) => {
     if (manualCloseRef.current) return;
@@ -150,40 +153,42 @@ export function useJarvisSocket(greeting = "JARVIS online."): JarvisSocket {
   }, []);
   addRef.current = add;
 
-  // Stop playback, drop any queued chunks, and reset the streamed-TTS sequence state.
-  const resetTtsQueue = useCallback(() => {
+  // Stop any audio, empty the chunk queue, and reset the per-utterance flags. `notifyEnd`
+  // sends tts_end so the backend un-mutes the mic (skip it when the caller already did).
+  const stopTts = useCallback((notifyEnd: boolean) => {
     if (audioRef.current) {
-      audioRef.current.pause();
+      try {
+        audioRef.current.pause();
+      } catch {
+        /* already gone */
+      }
       audioRef.current = null;
     }
-    for (const url of ttsQueueRef.current) URL.revokeObjectURL(url);
     ttsQueueRef.current = [];
-    ttsSeqRef.current = null;
+    ttsPlayingRef.current = false;
     ttsFinalRef.current = false;
-    ttsStartedRef.current = false;
+    ttsStartSentRef.current = false;
+    setSpeaking(false);
+    if (notifyEnd) wsRef.current?.send(JSON.stringify({ action: "tts_end" }));
   }, []);
 
-  // Play the next queued chunk; when the queue drains AND the final chunk has been
-  // seen, the turn is over -> tell the backend (tts_end) so it can unmute the mic.
   const playNextTts = useCallback(() => {
     const url = ttsQueueRef.current.shift();
     if (!url) {
+      // Queue drained. If the final chunk has arrived, the utterance is complete.
+      ttsPlayingRef.current = false;
       if (ttsFinalRef.current) {
+        ttsFinalRef.current = false;
+        ttsStartSentRef.current = false;
         setSpeaking(false);
-        ttsSeqRef.current = null;
-        ttsStartedRef.current = false;
         wsRef.current?.send(JSON.stringify({ action: "tts_end" }));
       }
-      // else: queue is empty but more chunks are still coming — wait for them.
       return;
     }
+    ttsPlayingRef.current = true;
     const a = new Audio(url);
     audioRef.current = a;
     setSpeaking(true);
-    if (!ttsStartedRef.current) {
-      ttsStartedRef.current = true;
-      wsRef.current?.send(JSON.stringify({ action: "tts_start" }));
-    }
     const advance = () => {
       URL.revokeObjectURL(url);
       if (audioRef.current === a) audioRef.current = null;
@@ -192,35 +197,33 @@ export function useJarvisSocket(greeting = "JARVIS online."): JarvisSocket {
     a.onended = advance;
     a.onerror = advance;
     a.play()
+      .then(() => {
+        if (!ttsStartSentRef.current) {
+          ttsStartSentRef.current = true;
+          wsRef.current?.send(JSON.stringify({ action: "tts_start" }));
+        }
+      })
       .catch(() => {
         addRef.current(
           "system",
           "Audio blocked by the browser — click the orb or send a message first, then try again.",
         );
-        resetTtsQueue();
-        setSpeaking(false);
-        wsRef.current?.send(JSON.stringify({ action: "tts_end" }));
+        stopTts(true);
       });
-  }, [resetTtsQueue]);
+  }, [stopTts]);
 
-  // Enqueue one streamed chunk. `seq` groups a reply's chunks; a new seq resets the
-  // queue. `final` marks the last chunk. A chunk with no seq (older backend) is its
-  // own one-shot sequence, so behavior is unchanged for a single, whole-reply clip.
   const playTts = useCallback(
-    (b64: string, seq?: number, final = true) => {
-      const effSeq = typeof seq === "number" ? seq : (ttsSeqRef.current ?? 0) + 1;
-      if (ttsSeqRef.current !== effSeq) {
-        resetTtsQueue();
-        ttsSeqRef.current = effSeq;
-      }
-      if (final) ttsFinalRef.current = true;
+    (b64: string, seq: number, final: boolean) => {
+      // seq 0 starts a fresh utterance — clear anything still queued/playing from before.
+      if (seq === 0) stopTts(false);
       const blob = new Blob([Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))], {
         type: "audio/mpeg",
       });
       ttsQueueRef.current.push(URL.createObjectURL(blob));
-      if (!audioRef.current) playNextTts();
+      if (final) ttsFinalRef.current = true;
+      if (!ttsPlayingRef.current) playNextTts();
     },
-    [resetTtsQueue, playNextTts],
+    [stopTts, playNextTts],
   );
 
   const connect = useCallback(() => {
@@ -285,6 +288,25 @@ export function useJarvisSocket(greeting = "JARVIS online."): JarvisSocket {
           else if (!audioRef.current) setSpeaking(false);
         }
         if (d.type === "emotion" && d.emotion) setMood(d.emotion);
+        if (d.type === "history" && Array.isArray(d.turns)) {
+          // Replayed on (re)connect so a deck switch doesn't blank the conversation. Seed the
+          // view with the recent turns the backend still holds, replacing the lone greeting.
+          const turns = (d.turns as { role: Role; text: string }[])
+            .filter((t) => t && t.text && t.text.trim())
+            .slice(-24)
+            .map(
+              (t) =>
+                ({ id: uid(), role: t.role === "user" ? "user" : "agent", text: t.text }) as Line,
+            );
+          if (turns.length) {
+            setLines((prev) => {
+              // Only seed if the view is still just the initial greeting — never clobber a
+              // conversation the user is already looking at.
+              const onlyGreeting = prev.length <= 1 && prev.every((l) => l.role === "system");
+              return onlyGreeting ? turns : prev;
+            });
+          }
+        }
         if (d.type === "transcription" || d.type === "transcript") addRef.current("user", txt);
         if (d.type === "llm_chunk" && d.text) {
           streamBufRef.current += d.text as string;
@@ -295,20 +317,15 @@ export function useJarvisSocket(greeting = "JARVIS online."): JarvisSocket {
           resetStream();
           addRef.current("agent", txt);
         }
-        if (d.type === "tts_audio" && d.data)
-          playTts(
-            d.data as string,
-            typeof d.tts_seq === "number" ? (d.tts_seq as number) : undefined,
-            d.final !== false,
-          );
+        if (d.type === "tts_audio" && d.data) {
+          playTts(d.data as string, Number(d.seq) || 0, Boolean(d.final ?? true));
+        }
         if ((d.type === "system" || d.type === "tts_error") && txt.trim()) {
           addRef.current("system", txt);
         }
         if (d.type === "tts_stop") {
-          resetTtsQueue();
-          setSpeaking(false);
+          stopTts(true);
           resetStream();
-          wsRef.current?.send(JSON.stringify({ action: "tts_end" }));
         }
         if (d.type === "open_trading") {
           if (!window.electronAPI?.openTrading) {
@@ -357,7 +374,7 @@ export function useJarvisSocket(greeting = "JARVIS online."): JarvisSocket {
         /* ignore malformed packet */
       }
     };
-  }, [playTts, resetTtsQueue, scheduleReconnect, flushPendingActions, resetStream, scheduleFlush]);
+  }, [playTts, stopTts, scheduleReconnect, flushPendingActions, resetStream, scheduleFlush]);
   connRef.current = connect;
 
   useEffect(() => {

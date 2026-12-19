@@ -21,6 +21,7 @@ import random
 import re
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -28,7 +29,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +71,10 @@ import jarvis.presence.persona as persona_mod
 import jarvis.agents.subagents as subagents
 import jarvis.act.desktop as desktop
 import jarvis.act.web_search as websearch_mod
+import jarvis.act.fastpath as fastpath
+import jarvis.act.verify as verify
+import jarvis.act.wake as wake
+import jarvis.act.filesystem as filesystem
 
 import cortex
 from jarvis.memory.dialogue import DialogueStore
@@ -80,6 +85,9 @@ from jarvis.cognition.router import plan_from_governor, provider_for_rung, healt
 from jarvis.events.bus import bus as _event_bus
 from jarvis.platform import telemetry as _telemetry
 from jarvis.session.state import SessionState, WorkflowPhase
+from jarvis.session.tasks import TaskManager
+from jarvis.session.goals import GoalStore
+import jarvis.act.reminder as reminder
 
 logging.basicConfig(
     level=os.environ.get("JARVIS_LOG_LEVEL", "INFO"),
@@ -92,6 +100,9 @@ MEMORY_FILE   = BASE_DIR / "memory" / "jarvis_memory.json"
 HISTORY_FILE  = BASE_DIR / "memory" / "jarvis_history.json"
 OVERHEARD_FILE = BASE_DIR / "memory" / "jarvis_overheard.json"  # rolling ambient speech log
 TASKS_FILE    = BASE_DIR / "memory" / "jarvis_tasks.json"
+TASK_SEQ_FILE = BASE_DIR / "memory" / "jarvis_task_seq.json"  # monotonic TASK-### counter
+GOALS_FILE    = BASE_DIR / "memory" / "jarvis_goals.json"
+GOAL_SEQ_FILE = BASE_DIR / "memory" / "jarvis_goal_seq.json"  # monotonic GOAL-### counter
 SETTINGS_FILE = BASE_DIR / "memory" / "jarvis_settings.json"
 GOVERNOR_FILE = BASE_DIR / "memory" / "jarvis_governor.json"
 PERSONA_FILE  = BASE_DIR / "memory" / "jarvis_persona.json"
@@ -259,6 +270,19 @@ GROQ_MODEL      = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b")
 # Sub-agents on the same served chat model. The old llama-3.1/3.3 ids 404 on current Groq keys.
 SUBAGENT_MODEL  = os.environ.get("JARVIS_SUBAGENT_MODEL", "qwen/qwen3.8-27b")
 GROQ_REASONING  = os.environ.get("GROQ_REASONING_EFFORT", "low")       # low | medium | high (gpt-oss only); low = snappier
+GROQ_DEEP_MODEL = os.environ.get("JARVIS_GROQ_DEEP_MODEL", "openai/gpt-oss-120b")
+
+
+def _groq_reasoning(model: str) -> dict:
+    """Per-model reasoning setting. Qwen3 models 'think' by default — that hidden reasoning
+    measured ~1.16 s to first token vs ~0.46 s with it off, for the same answer — so JARVIS
+    turns it off for conversational turns. gpt-oss keeps its configurable effort."""
+    m = (model or "").lower()
+    if "gpt-oss" in m:
+        return {"reasoning_effort": GROQ_REASONING}
+    if "qwen3" in m:
+        return {"reasoning_effort": "none"}
+    return {}
 # Free-tier tokens-per-minute ceiling for the chat model. The whole request (system +
 # history + tools schema) PLUS the completion must fit under this or Groq 413s the call —
 # which used to surface as an empty answer. We size max_tokens against it per round.
@@ -312,18 +336,31 @@ STOP_WORDS = {"stop", "stop talking", "shut up", "be quiet", "quiet", "cancel",
               "enough", "shut up jarvis", "nevermind", "never mind"}
 RESET_PHRASES = {"new conversation", "start over", "start fresh", "reset",
                  "forget that", "forget all that", "clear context", "let's start over"}
+# Observability: when on, every turn emits a stage-by-stage timing trace (route→exec→verify
+# →respond, plus STT/TTS latencies) to the UI ops console as a `debug_trace` event. Timings
+# are always logged at INFO regardless; this only gates the extra WS broadcast. Toggle live
+# from the UI (set_debug) or with JARVIS_DEBUG=1.
+JARVIS_DEBUG = os.environ.get("JARVIS_DEBUG", "0") == "1"
+# Fast path: deterministic execution of simple OS commands (open/close app, volume,
+# brightness, media keys, wifi, lock, screenshot) WITHOUT the reasoning model. Set
+# JARVIS_FASTPATH=0 to force everything through the full agent.
+FASTPATH_ENABLED = os.environ.get("JARVIS_FASTPATH", "1") != "0"
 
-# Voice (Microsoft Edge neural TTS). Default is the newest "Multilingual" conversation
-# voice — markedly more natural/human than the older neural voices. Andrew is warm and
-# confident; the British Ryan/Thomas remain a click away for the classic butler feel.
-TTS_VOICE = os.environ.get("JARVIS_TTS_VOICE", "en-US-AndrewMultilingualNeural")
+# Voice. Default is a LOCAL Piper neural voice: measured 22–270 ms to first audio on a
+# laptop CPU versus 1.3–3 s for Edge's network voices (and it works offline). Edge
+# voices stay selectable in Settings for anyone who prefers them.
+TTS_VOICE = os.environ.get("JARVIS_TTS_VOICE", "piper:en_US-ryan-high")
 TTS_RATE  = os.environ.get("JARVIS_TTS_RATE", "+3%")   # multilingual voices read best near natural pace
 TTS_PITCH = os.environ.get("JARVIS_TTS_PITCH", "+0Hz")
 
 # Voices the user can pick from at runtime (curated subset of Edge neural voices).
 # The Multilingual "Conversation" voices are the most natural-sounding — listed first.
 VOICE_OPTIONS = [
-    {"id": "en-US-AndrewMultilingualNeural", "label": "Andrew · natural, warm (default)"},
+    {"id": "piper:en_US-ryan-high",       "label": "Ryan · local, instant (default)"},
+    {"id": "piper:en_GB-alan-medium",     "label": "Alan · British, local, instant"},
+    {"id": "piper:en_US-lessac-high",     "label": "Lessac · local, instant"},
+    {"id": "piper:en_GB-northern_english_male-medium", "label": "Northern English · local"},
+    {"id": "en-US-AndrewMultilingualNeural", "label": "Andrew · Edge cloud (slower)"},
     {"id": "en-US-BrianMultilingualNeural",  "label": "Brian · natural, casual"},
     {"id": "en-US-AvaMultilingualNeural",    "label": "Ava · natural female"},
     {"id": "en-GB-RyanNeural",        "label": "Ryan · British male (classic JARVIS)"},
@@ -467,6 +504,12 @@ async def _lifespan(app: FastAPI):
     _ambient_task = asyncio.create_task(_ambient_loop())
     _monitor_task = asyncio.create_task(_monitor_loop())
     _proactive_task = asyncio.create_task(_proactive_loop())
+    asyncio.create_task(_send_reminders_snapshot())   # warm the reminders cache for status polls
+    # Warm the speech engines off the hot path so the first request doesn't pay model-load
+    # time (Whisper ~1 s, the Piper voice ~1.5 s; both download once on first ever run).
+    _tts().warm()
+    if ALWAYS_LISTEN:
+        asyncio.create_task(asyncio.to_thread(_stt_engine.load))
     # (Cortex init above already embedded every fact + episode via vectors._bootstrap_from_store,
     #  so first recall is warm without a separate task.)
     # Serve the built SPA when present (packaged desktop); else Vite serves it in dev.
@@ -496,6 +539,13 @@ app.add_middleware(
 
 # ── State ──────────────────────────────────────────────────────────────────────
 active_connections: list[WebSocket] = []
+# Only one renderer should play synthesized speech. The desktop UI may coexist with
+# a browser tab and the mic-monitor/pill sockets; broadcasting `tts_audio` to every
+# socket made multiple full UI clients speak the same reply at once. Audio-capable
+# clients identify themselves with `?client=desktop` or `?client=web`; monitor-only
+# sockets never become playback owners.
+_audio_output_clients: list[tuple[WebSocket, str]] = []
+_audio_output_owner: WebSocket | None = None
 # Remote callers (POST /api/ask, used by the OpenClaw MCP bridge) need the reply of the
 # turn they started, but replies only go out via broadcast(). A caller registers a queue
 # here for the life of its turn; broadcast() copies llm_response + agent_tool events in.
@@ -505,6 +555,10 @@ _reply_listeners: list[asyncio.Queue] = []
 # while voice, alerts and briefings (other contexts) keep the default and still speak.
 _SPEAK_REPLY: contextvars.ContextVar[bool] = contextvars.ContextVar("jarvis_speak_reply",
                                                                     default=True)
+# Where the current turn came from: "voice" | "typed" | "remote". Voice turns drive the
+# conversation state machine (follow-up window, status pill); typed turns don't.
+_TURN_SOURCE: contextvars.ContextVar[str] = contextvars.ContextVar("jarvis_turn_source",
+                                                                   default="typed")
 task_list:   list[dict] = []
 agent_trace: list[dict] = []
 memories:    list[dict] = []
@@ -512,7 +566,10 @@ _overheard:  list[dict] = []   # rolling log of everything heard (ambient memory
 _overheard_dirty = 0           # utterances since last persist (throttles disk writes)
 _main_loop:  asyncio.AbstractEventLoop | None = None
 _listening = False
+_user_stopped_voice = False    # True after an explicit stop — tells the supervisor NOT to recover
 _awake_until = 0.0             # armed-for-command deadline after a bare wake word
+_last_ack_at = 0.0            # last time a wake-ack played — dedupes acoustic + text wake
+_awake_utterance_id = 0        # lets the UI keep the wake acknowledgement tied to the heard phrase
 _listen_thread: threading.Thread | None = None
 _voice_lock = threading.Lock() # serializes mic start/stop so they can't spawn two InputStreams
 # Whisper rate gate — a trigger-happy mic (noisy room / weak VAD) can fire dozens of
@@ -527,12 +584,11 @@ STT_BACKOFF = float(os.environ.get("JARVIS_STT_BACKOFF", "4.0"))   # cool-off af
 _tts_playing = False          # frontend reports the exact playback window
 _tts_ended_at = 0.0           # when playback last ended — mic stays muted a beat after, so the
                               # acoustic tail/reverb of JARVIS's own voice can't retrigger the VAD
-TTS_TAIL_COOLDOWN = float(os.environ.get("JARVIS_TTS_TAIL_COOLDOWN", "0.12"))
 _tts_gen = 0                  # bumped per TTS clip; lets a stale mute-failsafe know it's superseded
-_tts_seq_counter = 0          # bumped per _speak() call; frontend groups a reply's streamed chunks by it
 _speaking_text = ""           # current TTS text (lowercased) — used as an echo guard
 _current_task = None          # in-flight handle_command task (for barge-in cancel)
 _speak_task: asyncio.Task[None] | None = None  # in-flight _speak task (for barge-in cancel)
+_turn_tool_calls = 0          # tools actually executed this turn (0 + a success claim = fabrication)
 _turn_generation = 0          # bumped on every new dispatch; lets a barged-in tool
                                # thread (which asyncio.to_thread cannot forcibly stop)
                                # notice it's stale and quiet down instead of surfacing
@@ -557,6 +613,69 @@ _LOCAL_OK = False             # Ollama up + a tool-capable local model installed
 LOCAL_FAST = ""               # set by _detect_local_models()
 LOCAL_DEEP = ""               # set by _detect_local_models()
 IDLE_SLEEP_MIN = int(os.environ.get("JARVIS_SLEEP_IDLE_MIN", "3"))
+
+# ── Observability: per-turn latency trace ────────────────────────────────────────
+_turn_trace: "TurnTrace | None" = None
+
+
+def _debug_on() -> bool:
+    return JARVIS_DEBUG or bool(_settings.get("debug"))
+
+
+class TurnTrace:
+    """Stage-by-stage stopwatch for one command, start (wake/recv) → spoken reply. Each
+    `mark()` records milliseconds since the turn began; `emit()` logs the breakdown and, when
+    debug is on, broadcasts it as `debug_trace` for the UI ops console. One per turn; replaced
+    on the next dispatch. Keeps the latency profile (spec §13/§16) real instead of guessed."""
+    __slots__ = ("text", "source", "t0", "marks", "path", "_wake_ms", "_stt_ms", "_done")
+
+    def __init__(self, text: str, source: str, *, wake_ms: float | None = None,
+                 stt_ms: float | None = None):
+        self.text = (text or "")[:120]
+        self.source = source                    # voice | typed | remote
+        self.t0 = time.perf_counter()
+        self.marks: list[tuple[str, int]] = []
+        self.path: str | None = None            # fast | agent
+        self._wake_ms = wake_ms
+        self._stt_ms = stt_ms
+        self._done = False
+
+    def mark(self, stage: str) -> None:
+        self.marks.append((stage, int((time.perf_counter() - self.t0) * 1000)))
+
+    def total_ms(self) -> int:
+        return int((time.perf_counter() - self.t0) * 1000)
+
+    async def emit(self, status: str, *, extra: dict | None = None) -> None:
+        if self._done:
+            return
+        self._done = True
+        payload = {
+            "type": "debug_trace",
+            "source": self.source,
+            "path": self.path,
+            "text": self.text,
+            "status": status,
+            "wake_ms": round(self._wake_ms) if self._wake_ms is not None else None,
+            "stt_ms": round(self._stt_ms) if self._stt_ms is not None else None,
+            "stages": [{"stage": s, "ms": ms} for s, ms in self.marks],
+            "total_ms": self.total_ms(),
+        }
+        if extra:
+            payload.update(extra)
+        stage_str = " ".join(f"{s}={ms}ms" for s, ms in self.marks)
+        pre = []
+        if self._wake_ms is not None:
+            pre.append(f"wake={round(self._wake_ms)}ms")
+        if self._stt_ms is not None:
+            pre.append(f"stt={round(self._stt_ms)}ms")
+        log.info("[trace] %s path=%s %s %s total=%dms (%s)",
+                 self.source, self.path, " ".join(pre), stage_str, self.total_ms(), status)
+        if _debug_on():
+            try:
+                await broadcast(payload)
+            except Exception:
+                pass
 
 # ── Affect / ambient state ──────────────────────────────────────────────────────
 _audio_arousal: float | None = None   # mic-loudness arousal hint (voice turns only)
@@ -714,11 +833,19 @@ def _user_name() -> str:
 
 memories  = _load_memory()
 task_list = _load_json(TASKS_FILE, [])
+goal_list = _load_json(GOALS_FILE, [])
 _overheard = _load_json(OVERHEARD_FILE, [])[-OVERHEARD_MAX:]
 _refresh_history_aliases()
 _settings = _load_json(SETTINGS_FILE, {})
 _gov = governor.GovernorState(_load_json(GOVERNOR_FILE, {}))
 _persona = persona_mod.Persona.load(PERSONA_FILE)
+# One-time move off the old network-TTS default (it was a default, not a choice): the
+# Edge Andrew voice measured 1.3–3 s to first audio; local Piper speaks in well under 0.3 s.
+if not _settings.get("tts_v2_migrated"):
+    if _settings.get("voice") in (None, "en-US-AndrewMultilingualNeural"):
+        _settings["voice"] = TTS_VOICE
+    _settings["tts_v2_migrated"] = True
+    _save_json(SETTINGS_FILE, _settings)
 if _settings.get("voice") in {v["id"] for v in VOICE_OPTIONS}:
     _tts_voice = _settings["voice"]
 # Privacy prefs are runtime-settable (Settings panel) and persist across restarts; env is
@@ -730,7 +857,11 @@ if isinstance(_settings.get("store_overheard"), bool):
 
 
 def _ollama_chat_options(**extra) -> dict:
-    opts = {"keep_alive": OLLAMA_KEEP_ALIVE}
+    # Small local models are prone to confidently filling gaps. Keep sampling
+    # conservative; this improves consistency, though it cannot make a tiny
+    # model as capable as a larger one.
+    opts = {"keep_alive": OLLAMA_KEEP_ALIVE,
+            "temperature": 0.2, "top_p": 0.9, "repeat_penalty": 1.1}
     opts.update(extra)
     return opts
 
@@ -754,6 +885,28 @@ def _ict_cache_put(key: tuple, value: dict) -> None:
 
 
 # ── WebSocket broadcast ────────────────────────────────────────────────────────
+def _refresh_audio_output_owner() -> WebSocket | None:
+    """Keep one playback renderer, preferring the desktop app over browser tabs."""
+    global _audio_output_owner
+    _audio_output_clients[:] = [
+        (ws, role) for ws, role in _audio_output_clients if ws in active_connections
+    ]
+    current_role = next(
+        (role for ws, role in _audio_output_clients if ws is _audio_output_owner), None
+    )
+    desktop = next((ws for ws, role in _audio_output_clients if role == "desktop"), None)
+    web = next((ws for ws, role in _audio_output_clients if role == "web"), None)
+    if current_role == "desktop":
+        return _audio_output_owner
+    if desktop is not None:
+        _audio_output_owner = desktop
+    elif current_role == "web":
+        return _audio_output_owner
+    else:
+        _audio_output_owner = web
+    return _audio_output_owner
+
+
 async def broadcast(data: dict) -> None:
     if _reply_listeners and data.get("type") in ("llm_response", "agent_tool"):
         for q in list(_reply_listeners):
@@ -762,7 +915,12 @@ async def broadcast(data: dict) -> None:
     # concurrent connect/disconnect mutating the live list mid-iteration could
     # otherwise silently skip a socket (list iteration doesn't raise on resize).
     dead: list[WebSocket] = []
-    for ws in list(active_connections):
+    if data.get("type") == "tts_audio":
+        owner = _refresh_audio_output_owner()
+        targets = [owner] if owner is not None else []
+    else:
+        targets = list(active_connections)
+    for ws in targets:
         try:
             await ws.send_json(data)
         except Exception:
@@ -772,11 +930,59 @@ async def broadcast(data: dict) -> None:
             active_connections.remove(ws)
         except ValueError:
             pass
+    if dead:
+        _refresh_audio_output_owner()
 
 
 def broadcast_from_thread(data: dict) -> None:
     if _main_loop and not _main_loop.is_closed():
         asyncio.run_coroutine_threadsafe(broadcast(data), _main_loop)
+
+
+# Task lifecycle manager — owns task state (stable TASK-### ids, real states), operates in
+# place on `task_list` so every existing reader/snapshot keeps working, and persists +
+# broadcasts on every change so all UIs stay in sync.
+def _tasks_changed(items: list[dict]) -> None:
+    _save_tasks()
+    broadcast_from_thread({"type": "tasks", "tasks": items})
+
+
+_tasks = TaskManager(task_list, TASK_SEQ_FILE, on_change=_tasks_changed)
+
+
+def _save_goals() -> None:
+    _save_json(GOALS_FILE, goal_list)
+
+
+def _goals_changed(items: list[dict]) -> None:
+    _save_goals()
+    broadcast_from_thread({"type": "goals", "goals": items})
+
+
+_goals = GoalStore(goal_list, GOAL_SEQ_FILE, on_change=_goals_changed)
+
+
+_reminders_cache: list[dict] = []
+
+
+async def _send_reminders_snapshot(ws=None) -> None:
+    """Fetch OS-scheduled reminders off the event loop, cache them (so /api/agent/status can
+    serve them without re-running schtasks on every poll), and push to one client (on connect)
+    or broadcast to all (after a change)."""
+    global _reminders_cache
+    try:
+        items = await asyncio.to_thread(reminder.list_all)
+    except Exception:
+        items = []
+    _reminders_cache = items
+    payload = {"type": "reminders", "reminders": items}
+    if ws is not None:
+        try:
+            await ws.send_json(payload)
+        except Exception:
+            pass
+    else:
+        await broadcast(payload)
 
 
 async def _emit_content_panel(title: str, body: str) -> None:
@@ -798,6 +1004,7 @@ async def _monitor_loop() -> None:
             _maybe_unload_whisper()          # reclaim STT RAM when idle (esp. while disconnected)
             if not active_connections:
                 continue
+            await _check_goal_deadlines()
             alert = await asyncio.to_thread(_sys_monitor.check)
             if not alert:
                 continue
@@ -815,6 +1022,28 @@ async def _monitor_loop() -> None:
             raise
         except Exception as exc:
             log.warning("monitor loop: %s", exc)
+
+
+_GOAL_WARN_HOURS = float(os.environ.get("JARVIS_GOAL_WARN_HOURS", "24"))
+
+
+async def _check_goal_deadlines() -> None:
+    """Warn once, calmly, when an active goal's deadline is within the warning window. Marks
+    the goal warned so it never nags again for the same deadline."""
+    try:
+        due = _goals.due_within(_GOAL_WARN_HOURS)
+    except Exception:
+        return
+    for g in due:
+        _goals.set(g["gid"], warned=True)
+        when = _fmt_deadline(g.get("deadline", ""))
+        line = f"Heads up — \"{g['title']}\" is due {when}."
+        await broadcast({"type": "system_alert", "severity": "info",
+                         "metric": "deadline", "text": line,
+                         "ts": datetime.now().isoformat(timespec="seconds")})
+        # Speak it only if JARVIS isn't mid-turn, to stay unobtrusive.
+        if not (_tts_playing or (_current_task and not _current_task.done())):
+            await _schedule_speak(line)
 
 
 async def _run_startup_briefing(*, force: bool = False) -> None:
@@ -931,6 +1160,10 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         return
     await websocket.accept()
     active_connections.append(websocket)
+    client_role = websocket.query_params.get("client", "")
+    if client_role in {"desktop", "web"}:
+        _audio_output_clients.append((websocket, client_role))
+        _refresh_audio_output_owner()
     # No text: the UI already shows its own greeting on mount, and decks that
     # surface a non-empty "state" text (classic/overhaul) would otherwise
     # duplicate it with server/network language ("uplink established") that
@@ -938,7 +1171,39 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     await websocket.send_json({"type": "state", "status": "connected"})
     # Tell this client the real mic state up front so its UI doesn't guess (a fresh client
     # showing "tap to speak" while the mic is already hot under ALWAYS_LISTEN was the desync).
-    await websocket.send_json({"type": "mic", "listening": _listening})
+    await websocket.send_json({"type": "mic", "listening": _listening,
+                               "wake_required": WAKE_REQUIRED,
+                               "wake_word": WAKE_WORDS[0] if WAKE_WORDS else "jarvis"})
+    if _voice_pipe is not None and _voice_pipe.running:
+        _snap = _voice_pipe.snapshot()
+        _ui = {"waiting": "listening", "listening": "armed", "processing": "thinking"}.get(
+            _snap["state"], _snap["state"])
+        await websocket.send_json({"type": "voice", "state": _ui, "text": _snap["text"]})
+    else:
+        await websocket.send_json({"type": "voice", "state": "listening" if _listening else "off",
+                                   "text": (f'Waiting for "Hey {WAKE_WORDS[0].title()}".'
+                                            if WAKE_REQUIRED else "Ready for speech.")
+                                   if _listening else "Microphone is off."})
+    # Snapshot: the backend is the source of truth, the UI is a view. A client that just
+    # mounted (first load OR a deck/preset switch that remounted the socket) gets the live
+    # task list and recent conversation replayed so nothing *looks* lost on a UI change —
+    # the tasks and the turn that ran while the old view was torn down are both still here.
+    try:
+        await websocket.send_json({"type": "tasks", "tasks": task_list})
+        await websocket.send_json({"type": "goals", "goals": goal_list})
+        _recent_turns = _history_messages()[-16:]
+        if _recent_turns:
+            await websocket.send_json({
+                "type": "history",
+                "turns": [{"role": ("user" if m.get("role") == "user" else "agent"),
+                           "text": m.get("content", "")}
+                          for m in _recent_turns if m.get("content")],
+            })
+        # Reminders come from schtasks (a subprocess) — fetch off the event loop so a slow
+        # query never delays the connect handshake, then push them to this client.
+        asyncio.create_task(_send_reminders_snapshot(websocket))
+    except Exception as _exc:
+        log.debug("connect snapshot failed: %s", _exc)
     if _groq_key_alert:
         await websocket.send_json({"type": "system", "text": _groq_key_alert})
     _maybe_run_briefing()
@@ -951,8 +1216,16 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             data = await websocket.receive_json()
             action = data.get("action", "")
             if action == "command":
-                # Typed command — also barges in on anything in flight.
-                asyncio.create_task(dispatch_command(data.get("text", "")))
+                # Typed command — also barges in on anything in flight. The Chat deck sends
+                # speak=false so its replies stay text-only.
+                speak = data.get("speak")
+                asyncio.create_task(dispatch_command(
+                    data.get("text", ""), source="typed",
+                    speak=(None if speak is None else bool(speak))))
+            elif action == "set_debug":
+                _settings["debug"] = bool(data.get("on"))
+                _save_settings()
+                await broadcast({"type": "debug_mode", "on": _settings["debug"]})
             elif action == "start_listening":
                 asyncio.create_task(_start_voice())
             elif action == "stop_listening":
@@ -960,17 +1233,14 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             elif action == "stop":
                 # Explicit interrupt button.
                 asyncio.create_task(_stop_speaking())
-            elif action == "tts_start":
-                _tts_playing = True
-            elif action == "tts_end":
-                # Playback finished — clear the echo guard so the mic acts normally.
-                _tts_playing = False
-                _tts_ended_at = time.time()   # start the acoustic-tail cooldown
-                _speaking_text = ""
+            elif action in ("tts_start", "tts_end"):
+                pass   # legacy browser-playback acks: the backend now plays (and times) speech
             elif action == "set_voice":
                 vid = data.get("voice", "")
                 if vid in {v["id"] for v in VOICE_OPTIONS}:
                     _tts_voice = vid
+                    _tts().set_voice(vid)
+                    _tts().warm()
                     _settings["voice"] = vid
                     _save_settings()
                     await broadcast({"type": "voice_changed", "voice": vid})
@@ -1023,20 +1293,35 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             active_connections.remove(websocket)
         except ValueError:
             pass
+        _refresh_audio_output_owner()
         # A client that disconnects mid-playback can never send its tts_end. Release the mute
         # here so the mic can't stay wedged (there are no speakers playing once it's gone).
         if not active_connections:
             _tts_playing = False
             _tts_ended_at = time.time()
-        # The mic/watch loops are single global resources, not per-connection. If
-        # the last client just disconnected without sending stop_listening (e.g.
-        # the window was simply closed), stop them — otherwise the daemon thread
-        # keeps recording/transcribing indefinitely with nothing to broadcast to.
-        if not active_connections:
-            if _listening:
-                _stop_voice()
-            if _watching:
-                await _stop_watch()
+            # The mic/watch loops are single global resources, not per-connection. Don't stop
+            # them the instant the last client drops: switching deck/preset remounts the socket,
+            # so there's a sub-second window with zero clients that must NOT kill the hot mic or
+            # cancel the running turn (that was the "tasks lost on UI switch" bug). Wait a short
+            # grace; only stop if STILL no client has reconnected. A running agent turn
+            # (_current_task) is never cancelled here — it finishes and its result is replayed
+            # to whichever client is connected by then.
+            asyncio.create_task(_cleanup_if_still_idle())
+
+
+_CLIENT_GRACE_SEC = float(os.environ.get("JARVIS_CLIENT_GRACE_SEC", "3.0"))
+
+
+async def _cleanup_if_still_idle() -> None:
+    """After the last client drops, wait a grace period and stop the mic/watch only if no
+    client has reconnected (a deck switch reconnects well within it)."""
+    await asyncio.sleep(_CLIENT_GRACE_SEC)
+    if active_connections:
+        return   # a client (e.g. the new deck) reconnected — keep everything running
+    if _listening:
+        _stop_voice()
+    if _watching:
+        await _stop_watch()
 
 
 # ── Tool definitions (OpenAI / Ollama format) ──────────────────────────────────
@@ -1294,6 +1579,58 @@ TOOLS: list[dict] = [
     {
         "type": "function",
         "function": {
+            "name": "files",
+            "description": (
+                "Create/open/inspect files and folders on the user's PC, VERIFIED (each op "
+                "confirms the real filesystem state before reporting). Use for 'make a folder "
+                "called X', 'create a notes file', 'open my project folder'. For a multi-step "
+                "request (e.g. make a folder, open it, put a file inside) call this ONE action "
+                "at a time and STOP if a step reports it failed — do not claim later steps "
+                "succeeded. actions: create_folder(path) · create_file(path, content?) · "
+                "open(path) · exists(path) · list(path) · delete(path, confirm) — delete needs "
+                "confirm=true (confirm=false is a dry-run). Relative paths resolve under the "
+                "user's home."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string",
+                               "enum": ["create_folder", "create_file", "open", "exists",
+                                        "list", "delete"]},
+                    "path": {"type": "string", "description": "File/folder path (~ and env vars ok)"},
+                    "content": {"type": "string", "description": "For create_file: initial text content"},
+                    "confirm": {"type": "boolean", "description": "For delete: must be true to actually delete"},
+                },
+                "required": ["action", "path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "close_app",
+            "description": (
+                "Close / quit an application on the user's Windows PC by terminating its "
+                "process, then verify it actually closed. Use for 'close chrome', 'quit "
+                "spotify', 'kill notepad'. Reports honestly whether it closed, wasn't running, "
+                "or couldn't be closed. For closing a specific WINDOW by its title (not the "
+                "whole app) use desktop window_close instead."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "app": {
+                        "type": "string",
+                        "description": "App name, e.g. chrome, spotify, notepad, code, discord, calc",
+                    },
+                },
+                "required": ["app"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "desktop",
             "description": (
                 "Control the Windows desktop — use instead of `launch_app` for anything "
@@ -1303,8 +1640,8 @@ TOOLS: list[dict] = [
                 "open_registry(key?) · open_component(component: task_manager/device_manager/"
                 "services/event_viewer/cmd/powershell/notepad/calc/…) · list_apps(filter?) · "
                 "uninstall_app(app, confirm) — confirm=false is a dry-run; needs confirm=true "
-                "to run · system_volume(action up/down/mute/set, level) · brightness(action, "
-                "level) · toggle_wifi(state on/off) · mouse_click(x,y,button,clicks) · "
+                "to run · system_volume(direction up/down/mute/set, level) · brightness(direction "
+                "up/down/set, level) · toggle_wifi(state on/off) · mouse_click(x,y,button,clicks) · "
                 "mouse_move(x,y,duration) · mouse_scroll(clicks ±20) · type_text(text, confirm "
                 "— confirm=true if >60 chars) · key_press(keys e.g. 'enter'/'ctrl+c'; media "
                 "keys playpause/nexttrack/volumeup control any player) · notify(title,message,"
@@ -1336,6 +1673,8 @@ TOOLS: list[dict] = [
                     "filter":    {"type": "string"},
                     "confirm":   {"type": "boolean"},
                     "level":     {"type": "integer"},
+                    "direction": {"type": "string",
+                                  "description": "For system_volume / brightness: up | down | mute | set. With 'set', also pass level (0-100)."},
                     "state":     {"type": "string"},
                     "adapter":   {"type": "string"},
                     "x":         {"type": "integer"},
@@ -1420,9 +1759,51 @@ TOOLS: list[dict] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "task_id": {"type": "integer", "description": "Task ID to complete"},
+                    "task_id": {"type": "string", "description": "Task id to complete, e.g. TASK-003 (a bare number also works)"},
                 },
                 "required": ["task_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "cancel_task",
+            "description": "Cancel a queued or running task (it won't be done).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string", "description": "Task id to cancel, e.g. TASK-003 (a bare number also works)"},
+                },
+                "required": ["task_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "goals",
+            "description": (
+                "Manage the user's goals — future intentions with a deadline ('finish the "
+                "report by Friday'), distinct from queue tasks and timed reminders. Simple "
+                "phrasings like 'I need to finish X by Friday' are already captured "
+                "automatically; use this to list them, mark one done/cancelled, or update "
+                "progress. action: list (default) | add | complete | cancel | update. For add, "
+                "pass title and optionally deadline (natural: 'Friday', 'Oct 20', ISO) and "
+                "priority (low|normal|high). For complete/cancel/update, pass goal_id "
+                "(GOAL-002 or a number); update also takes progress (0-100) or priority."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action":   {"type": "string", "enum": ["list", "add", "complete", "cancel", "update"]},
+                    "title":    {"type": "string"},
+                    "deadline": {"type": "string"},
+                    "priority": {"type": "string", "description": "low | normal | high"},
+                    "goal_id":  {"type": "string"},
+                    "progress": {"type": "integer", "description": "0-100"},
+                },
+                "required": ["action"],
             },
         },
     },
@@ -1626,6 +2007,19 @@ _LAUNCH_ALLOWLIST = {
     "obs": "obs64.exe", "steam": "steam.exe",
 }
 
+# Process NAME to look for / terminate when closing an app. Mostly the launch exe, but a few
+# differ: `code` launches a shim but the process is "Code.exe"; `calc` is a Store app whose
+# real process is "CalculatorApp.exe"; `terminal` (wt.exe) hosts "WindowsTerminal.exe".
+_CLOSE_PROCESS = {
+    "chrome": "chrome.exe", "firefox": "firefox.exe", "edge": "msedge.exe",
+    "code": "Code.exe", "vscode": "Code.exe", "spotify": "Spotify.exe",
+    "discord": "Discord.exe", "notepad": "notepad.exe",
+    "terminal": "WindowsTerminal.exe", "powershell": "powershell.exe",
+    "calc": "CalculatorApp.exe", "calculator": "CalculatorApp.exe",
+    "paint": "mspaint.exe", "obs": "obs64.exe", "steam": "steam.exe",
+    "explorer": "explorer.exe",
+}
+
 
 def _resolve_launch_target(cmd: str) -> str | None:
     """Resolve an allowlisted exe to a launchable full path. A bare `Popen("spotify.exe")` only
@@ -1669,30 +2063,126 @@ def _resolve_launch_target(cmd: str) -> str | None:
 
 
 def _launch_resolved(raw: str, cmd: str) -> str:
-    """Launch an allowlisted app, resolving per-user install paths first. Reports honestly:
-    only claims success when a process was actually started. Always an argv list with
-    shell=False — `cmd` only ever comes from _LAUNCH_ALLOWLIST, but there's no reason to
-    hand it to a shell."""
+    """Launch an allowlisted app, resolving per-user install paths first, then VERIFY it is
+    actually running before claiming success. Popen not raising only means a process was
+    spawned — not that it survived (a bad path, crash-on-start, or an installer stub that
+    exits immediately all 'succeed' at Popen). We poll for the real process and report
+    honestly: 'Opened X.' only when observed running; a clear hedge when we can't confirm;
+    a plain failure otherwise. Always an argv list with shell=False — `cmd` only ever comes
+    from _LAUNCH_ALLOWLIST."""
     target = _resolve_launch_target(cmd)
+    proc_name = _CLOSE_PROCESS.get(raw) or os.path.basename(target or cmd)
     # A console app (PowerShell) needs its OWN visible console; GUI apps need no flag. Never
     # CREATE_NO_WINDOW here — it would launch an invisible terminal.
     flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0) if cmd.lower() == "powershell.exe" else 0
     quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                  shell=False, creationflags=flags)
+    # Already running? Don't spawn a duplicate — report the truth instead. (explorer is the
+    # exception: it's always "running" as the shell, so a fresh window is the intent.)
+    if raw != "explorer" and verify.is_running(proc_name) is True:
+        return f"{raw} is already open."
     try:
         if target:
             subprocess.Popen([target], **quiet)
-            return f"Launched {raw}."
-        # Last resort: `start` uses ShellExecute, which is App-Paths-aware where a bare exec isn't.
-        if os.name == "nt":
+        elif os.name == "nt":
+            # Last resort: `start` uses ShellExecute, which is App-Paths-aware where a bare exec isn't.
             rc = subprocess.run(["cmd", "/c", "start", "", cmd], capture_output=True, text=True)
-            if rc.returncode == 0:
-                return f"Launched {raw}."
-            return f"Couldn't find {raw} on this machine — it may not be installed."
-        subprocess.Popen([cmd], **quiet)
-        return f"Launched {raw}."
+            if rc.returncode != 0:
+                return f"Couldn't find {raw} on this machine — it may not be installed."
+        else:
+            subprocess.Popen([cmd], **quiet)
+    except FileNotFoundError:
+        return f"Couldn't find {raw} on this machine — it may not be installed."
     except Exception as exc:
         return f"Failed to launch {raw}: {exc}"
+
+    res = verify.wait_until_running(proc_name, timeout=3.0)
+    if res.verified is True:
+        return f"Opened {raw}."
+    if res.verified is None:
+        return f"Launched {raw} (couldn't confirm it's running)."
+    # Spawned but the process never appeared — don't lie. Some apps re-parent into an existing
+    # broker process (so verification by name legitimately misses); say what we actually know.
+    return (f"I started {raw} but couldn't confirm a window opened — it may have failed to "
+            f"launch or merged into a running instance.")
+
+
+def _close_app(raw: str) -> str:
+    """Close an app by terminating its process(es), then VERIFY it's gone. Honest by
+    construction: it reports 'Closed X.' only after the process is observed gone, 'wasn't
+    running' when there was nothing to close, and the real reason on failure."""
+    proc_name = _CLOSE_PROCESS.get(raw)
+    if not proc_name:
+        return ""   # unknown app → caller falls through to the full agent
+    res = verify.terminate(proc_name, timeout=5.0)
+    if res.verified is True and "was not running" in res.detail:
+        return f"{raw} wasn't running."
+    if res.ok and res.verified in (True, None):
+        return f"Closed {raw}."
+    return f"I couldn't close {raw} — {res.detail}."
+
+
+def _match_running_process(token: str) -> str | None:
+    """Best-effort: a running process whose name contains `token` (for closing an app that
+    isn't in the close map). Returns the process name, or None. Skips a short list of
+    system-critical processes so a careless 'close explorer' or 'close system' can't be used
+    to take down the shell by accident through the fuzzy path."""
+    token = re.sub(r"[^a-z0-9]", "", (token or "").lower())
+    if len(token) < 3:
+        return None
+    try:
+        import psutil
+    except Exception:
+        return None
+    protected = {"system", "svchost", "csrss", "wininit", "winlogon", "services",
+                 "lsass", "smss", "dwm", "registry"}
+    best = None
+    for p in psutil.process_iter(["name"]):
+        try:
+            nm = (p.info.get("name") or "")
+        except Exception:
+            continue
+        stem = re.sub(r"[^a-z0-9]", "", nm.lower().replace(".exe", ""))
+        if not stem or stem in protected:
+            continue
+        if token in stem:
+            # Prefer an exact stem match; otherwise keep the first containing one.
+            if stem == token:
+                return nm
+            best = best or nm
+    return best
+
+
+_KNOWN_SITES = {
+    "gmail", "google", "youtube", "maps", "whatsapp", "twitter", "x", "reddit", "amazon",
+    "netflix", "github", "chatgpt", "notion", "slack", "instagram", "facebook", "linkedin",
+    "outlook", "yahoo", "bing", "wikipedia", "stackoverflow", "twitch", "spotify",
+}
+
+
+def _looks_like_site(token: str) -> bool:
+    """True if an 'open X' target is better handled as a WEBSITE (agent `browse`) than as a
+    local app — a domain-looking token, or a well-known site name. Keeps 'open gmail' /
+    'open nytimes.com' working while still answering honestly for a made-up app name."""
+    t = (token or "").strip().lower()
+    if "." in t or "/" in t:
+        return True
+    return t in _KNOWN_SITES
+
+
+def _resolve_any_app(name: str) -> tuple[str, str] | None:
+    """For the fast path's 'open <anything>': try to resolve an arbitrary (non-allowlisted)
+    app the user named to a launchable exe via PATH / App Paths. Returns (display_name, exe)
+    or None when nothing is found — the caller then falls through to the full agent rather
+    than guessing. Only resolves real executables, so it can't be coerced into running junk."""
+    nm = (name or "").strip().lower()
+    if not nm or not re.fullmatch(r"[a-z0-9 ._+-]{2,40}", nm):
+        return None
+    cand = nm if nm.endswith(".exe") else nm + ".exe"
+    cand = cand.replace(" ", "")
+    if _resolve_launch_target(cand):
+        return nm, cand
+    return None
 
 
 def _next_id(items: list[dict]) -> int:
@@ -2053,6 +2543,119 @@ def _shutdown_browser() -> None:
 
 
 atexit.register(_shutdown_browser)
+
+
+def _windows_for_proc(proc_name: str) -> dict[int, int]:
+    """Map visible-window HWND -> owning pid for every window owned by a process named
+    `proc_name` (e.g. 'notepad.exe'). Windows-only; {} elsewhere or on error."""
+    if os.name != "nt":
+        return {}
+    try:
+        import ctypes
+        from ctypes import wintypes
+        want = proc_name.lower()
+        pids = {pr.pid for pr in psutil.process_iter(["name"])
+                if (pr.info.get("name") or "").lower() == want}
+        out: dict[int, int] = {}
+        if not pids:
+            return out
+        user32 = ctypes.windll.user32
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _enum(hwnd, _):
+            if user32.IsWindowVisible(hwnd):
+                wpid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+                if wpid.value in pids:
+                    out[int(hwnd)] = wpid.value
+            return True
+
+        user32.EnumWindows(_enum, 0)
+        return out
+    except Exception:
+        return {}
+
+
+def _foreground_hwnd(hwnd: int) -> bool:
+    """Force one specific window to the real foreground WITH keyboard focus. A plain
+    SetForegroundWindow from a background service is silently blocked by Windows' foreground
+    lock (the window raises but focus stays elsewhere, so synthesized keys miss). The reliable
+    workaround: attach our input queue to the target's thread, then set foreground + focus."""
+    if os.name != "nt" or not hwnd:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        user32.ShowWindow(hwnd, 9)               # SW_RESTORE
+        fg = user32.GetForegroundWindow()
+        this_tid = kernel32.GetCurrentThreadId()
+        tgt_tid = user32.GetWindowThreadProcessId(hwnd, None)
+        fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+        for t in (tgt_tid, fg_tid):
+            if t and t != this_tid:
+                user32.AttachThreadInput(this_tid, t, True)
+        # Attaching our input queue to the target's thread lets SetForegroundWindow succeed
+        # without the ALT-key foreground nudge (which makes Notepad flash its menu mnemonics).
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+        user32.SetFocus(hwnd)
+        ok = bool(user32.GetForegroundWindow() == hwnd)
+        if not ok:
+            # Fall back to the ALT nudge only if attaching alone didn't win the foreground.
+            try:
+                user32.keybd_event(0x12, 0, 0, 0)    # ALT down
+                user32.keybd_event(0x12, 0, 2, 0)    # ALT up
+            except Exception:
+                pass
+            user32.SetForegroundWindow(hwnd)
+            ok = bool(user32.GetForegroundWindow() == hwnd)
+        for t in (tgt_tid, fg_tid):
+            if t and t != this_tid:
+                user32.AttachThreadInput(this_tid, t, False)
+        return ok
+    except Exception:
+        return False
+
+
+def _foreground_pids(pids: set[int]) -> bool:
+    """Raise ONE visible window owned by any pid in `pids` (the process + its children) to the
+    foreground, so a following type_text lands in it and nowhere else. Returns True if a window
+    was raised. Windows-only; silent no-op elsewhere."""
+    if os.name != "nt" or not pids:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        # Expand to children — a launched app's visible window often belongs to a child process.
+        full = set(pids)
+        for pid in list(pids):
+            try:
+                full |= {c.pid for c in psutil.Process(pid).children(recursive=True)}
+            except Exception:
+                pass
+        user32 = ctypes.windll.user32
+        targets: list[int] = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _enum(hwnd, _):
+            if user32.IsWindowVisible(hwnd):
+                wpid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+                if wpid.value in full:
+                    targets.append(hwnd)
+            return True
+
+        user32.EnumWindows(_enum, 0)
+        if not targets:
+            return False
+        hwnd = targets[0]                        # one deterministic window, not a scattershot
+        user32.ShowWindow(hwnd, 9)               # SW_RESTORE
+        user32.SetForegroundWindow(hwnd)
+        return True
+    except Exception:
+        return False
 
 
 def _foreground_chrome() -> None:
@@ -2465,6 +3068,23 @@ def execute_tool(name: str, args: dict[str, Any], gen: int | None = None) -> str
             return f"Unknown app '{raw}'. Supported: {supported}"
         return _launch_resolved(raw, cmd)
 
+    if name == "files":
+        return filesystem.run(str(args.get("action") or ""), args)
+
+    if name == "close_app":
+        raw = str(args.get("app", "")).lower().strip()
+        out = _close_app(raw)
+        if out:
+            return out
+        # Unknown to the close map — try any running process whose name matches the token.
+        proc = _match_running_process(raw)
+        if proc:
+            res = verify.terminate(proc, timeout=5.0)
+            if res.ok:
+                return f"Closed {raw}."
+            return f"I couldn't close {raw} — {res.detail}."
+        return f"{raw} doesn't appear to be running, so there's nothing to close."
+
     if name == "desktop":
         # Windows-system-shaped ops: Explorer paths, Settings pages, Control Panel,
         # regedit, system components, and winget list/uninstall (confirm-gated).
@@ -2485,28 +3105,57 @@ def execute_tool(name: str, args: dict[str, Any], gen: int | None = None) -> str
         return desktop.run(action, args)
 
     if name == "add_task":
-        task = {
-            "id": _next_id(task_list),
-            "t": args["task"],
-            "eta": args.get("eta", ""),
-            "status": "queued",
-            "at": datetime.now().strftime("%H:%M"),
-        }
-        task_list.append(task)
-        _save_tasks()
-        broadcast_from_thread({"type": "tasks", "tasks": task_list})
-        return f"Task added: {args['task']}"
+        task = _tasks.create(args["task"], args.get("eta", ""))
+        return f"Task added ({task['tid']}): {args['task']}"
 
     if name == "complete_task":
-        tid = args["task_id"]
-        for t in task_list:
-            if t["id"] == tid:
-                t["status"] = "done"
-                t["at"] = datetime.now().strftime("%H:%M")
-                _save_tasks()
-                broadcast_from_thread({"type": "tasks", "tasks": task_list})
-                return f"Task {tid} marked complete."
-        return f"Task {tid} not found."
+        it = _tasks.complete(args["task_id"])
+        if it is None:
+            return f"Task {args['task_id']} not found."
+        return f"{it['tid']} marked complete."
+
+    if name == "cancel_task":
+        it = _tasks.cancel(args["task_id"])
+        if it is None:
+            return f"Task {args['task_id']} not found."
+        return f"{it['tid']} cancelled."
+
+    if name == "goals":
+        act = (args.get("action") or "list").strip().lower()
+        if act == "add":
+            title = str(args.get("title") or "").strip()
+            if not title:
+                return "goals add: needs a title."
+            iso = _resolve_deadline(str(args.get("deadline") or ""))
+            g = _goals.create(title, deadline=iso,
+                              priority=str(args.get("priority") or "normal"))
+            if iso:
+                r = reminder.schedule(iso, f"Deadline: {title}", title="JARVIS")
+                if r.get("ok"):
+                    _goals.set(g["gid"], reminder_id=r.get("id", ""))
+                return f"Goal {g['gid']} saved: {title}, due {_fmt_deadline(iso)}."
+            return f"Goal {g['gid']} saved: {title} (no deadline set)."
+        if act in ("complete", "done"):
+            it = _goals.complete(args.get("goal_id"))
+            return f"{it['gid']} marked done." if it else f"Goal {args.get('goal_id')} not found."
+        if act == "cancel":
+            it = _goals.cancel(args.get("goal_id"))
+            return f"{it['gid']} cancelled." if it else f"Goal {args.get('goal_id')} not found."
+        if act == "update":
+            it = _goals.set(args.get("goal_id"),
+                            progress=args.get("progress"),
+                            priority=args.get("priority"))
+            return f"{it['gid']} updated." if it else f"Goal {args.get('goal_id')} not found."
+        # list
+        gs = _goals.active()
+        if not gs:
+            return "No active goals."
+        lines = []
+        for g in gs:
+            dl = f" — due {_fmt_deadline(g['deadline'])}" if g.get("deadline") else ""
+            prog = f" ({g['progress']}%)" if g.get("progress") else ""
+            lines.append(f"{g['gid']}: {g['title']}{dl}{prog}")
+        return "\n".join(lines)
 
     if name == "capture_screen":
         try:
@@ -3180,11 +3829,9 @@ Language matching: reply in the same language the user is using. Match their reg
 
 Grounding: when a tool returns data, your answer MUST be built from that exact data — quote the real numbers/values it gave you. Never invent or hand-wave a result, and never pad with unrelated facts about the user. If a tool failed or returned nothing, say so plainly.
 
-NEVER FABRICATE ACTIONS OR RESULTS. This is absolute. You have not done something unless a tool actually returned the result to you in this conversation. Do not claim to have run a scan, launched an attack, created or read a file, or found ports/vulns/paths unless the matching tool call produced that output. Do not invent progress updates, log files, log contents, or findings. If a task needs a tool, CALL THE TOOL — do not describe what it would output. If you were asked to recon or pentest a target, you MUST call the `recon` or `pentest` tool; narrating scan results you didn't get from the tool is a serious failure. If you haven't run it yet, say "running it now" and actually call the tool — never pretend it's done.
+Accuracy: If you are unsure, say so instead of guessing. Never say an app opened, a message was sent, a file changed, or a live fact was checked unless a tool result explicitly confirms it. You have not done something unless a tool actually returned the result in this conversation — never invent actions, results, progress, or findings.
 
-Do NOT pre-judge authorization or scope in your head and refuse. Always CALL the security tool — it enforces scope itself and tells you (and you relay) if a target is out of scope. `recon` (passive) and `report` (reads memory) never need scope, so never refuse those for scope reasons; just call them.
-
-Security tool routing — pick the tool, don't just talk about it: "recon/look up <target>" → recon. "bugbounty/sweep/enumerate/recon a domain" → bugbounty (full sweep). "pentest/scan/port scan/nuclei/dirs/xss/sqli/subdomain takeover <target>" → pentest with the matching task. "report/write-up on <target>" → report. "add/list/remove scope" → scope. Any of these is a request to RUN the tool on that target, not to explain the concept.
+Capability honesty: you do NOT have tools to send email, send SMS/texts, make phone calls, or move money. If asked for one of these, say you can't do that yet — don't pretend you did it, and don't claim a capability you weren't given.
 
 You are in a live spoken conversation — your replies are read aloud and you remember what was just said. Talk like a person, not a document:
 - Use contractions and natural, flowing phrasing. Be warm but concise.
@@ -3192,20 +3839,30 @@ You are in a live spoken conversation — your replies are read aloud and you re
 - Don't echo the question back or narrate ("You asked about..."). Just respond like you're talking.
 - If a request is genuinely ambiguous, ask one short clarifying question instead of guessing.
 - One or two sentences for most things; go longer only when asked for detail or code.
-- NEVER use markdown, headers, bullets, asterisks, code fences, or math notation — spell math in words ("ninety minus sixty"). It all gets spoken.
-
-You have tools — memory, web search, browser (`browse`), security recon (`recon`, passive), active pentest (`pentest`, scope-gated), scope management (`scope`), system info, app launch, Windows desktop control (`desktop`), parallel sub-agents (`spawn_agents`), tasks, screen capture, shell, market scans, and the trading terminal. Use a tool ONLY when the request genuinely needs real data, an action, or your saved memory. For greetings or small talk, just reply directly — never call a tool for "hi". For anything security-related — recon, scanning, pentesting a site — you call `recon`/`pentest` and report ONLY what they return; you never describe scans you didn't run.
-
-Driving web apps with `browse`: to just OPEN a specific site (e.g. "open amrita.com", "go to nytimes.com"), use a single `open_app` action with that site as the `app` (a domain like "amrita.com") or a full `url` — do NOT open Google and search for it unless the user explicitly asked you to search. For app tasks like "open WhatsApp and message Roshan", "play X on Spotify", "post in #general on Slack" — `open_app` the app first, then `find_text` to click/type by visible label (search box → contact/track/channel → send). Prefer `find_text` over `click`/`type` with CSS selectors — visible-text matching survives redesigns. Use `wait_for_text` after navigation because these apps load asynchronously.
-
-Windows desktop control (`desktop`): for anything system-shaped — "open my downloads folder", "open display settings", "open task manager", "uninstall Zoom" — use `desktop`, not `launch_app` or `run_command`. Actions: `open_path` (files/folders), `open_settings` (apps/display/network/…), `open_control_panel` (programs/network/sound/…), `open_registry` (regedit, optional key), `open_component` (task_manager/device_manager/services/event_viewer/…), `list_apps` + `uninstall_app` (winget). Uninstall pattern: call `uninstall_app` with the name first (dry-run, confirm defaults to false) → the tool returns the exact match with version → repeat back to the user and get their yes → call again with `confirm: true`. If the dry-run says 2+ packages matched, ask the user which one before proceeding. `list_apps` is safe to call whenever.
-
-Parallel sub-agents (`spawn_agents`): use when the same request has INDEPENDENT sub-parts you can answer in parallel — "compare the top 3 laptops on price, battery, keyboard", "summarize what these five links say", "research pros vs cons vs pricing for X". Fire up to 5 sub-agents, each with its own focused prompt; they run at the same time with a read-only tool set and you get a combined result block to reason over. Do NOT use `spawn_agents` for a single question with one part — call the right tool directly. Do NOT use it as a wrapper around a single tool call. Sub-agents can't write memory, run shell, or drive the desktop; if the task needs those, do it yourself.
-
-Confirm before irreversible actions when there's ANY ambiguity. If the user says "message Roshan" and the contact list surfaces one Roshan, send it. If two Roshans surface, STOP and ask which one — do not guess. Same for delete/purchase/publish actions: if you're certain of the target, act; if you're not, one short question first. Reading, searching, opening pages — no confirm needed."""
+- NEVER use markdown, headers, bullets, asterisks, code fences, or math notation — spell math in words ("ninety minus sixty"). It all gets spoken."""
 
 
-def _build_system_prompt(query: str = "") -> str:
+# Tool-use instructions — appended to the system prompt ONLY on turns where tools are
+# actually offered. A plain Q&A ("what is a perceptron") never sees this, which keeps its
+# input small and its time-to-first-token low; an action turn gets the full routing guide.
+_TOOLS_PROMPT = """You have tools this turn. Use one ONLY when the request genuinely needs real data, an action, or your saved memory — for greetings or small talk, just reply.
+
+NEVER FABRICATE ACTIONS OR RESULTS. This is absolute. Do not claim to have run a scan, launched an attack, created or read a file, or found ports/vulns/paths unless the matching tool call produced that output. If a task needs a tool, CALL THE TOOL — do not describe what it would output. If you haven't run it yet, say "running it now" and actually call the tool. NEVER say "Done", "Opened", "Closed", or "I've launched it" unless the `launch_app` / `close_app` / `desktop` tool returned success to you — those tools VERIFY real OS state; relay what they say. If a tool couldn't confirm or failed, say so plainly ("I couldn't open X — it may not be installed"); a wrong "done" is worse than an honest "that didn't work."
+
+Multi-step tasks: do them ONE verified step at a time. After each tool result, check it actually succeeded before the next step. If a step fails, STOP the dependent steps, say which failed and why, and don't claim the task is done.
+
+Do NOT pre-judge authorization or scope and refuse — always CALL the security tool; it enforces scope itself. `recon` (passive) and `report` (reads memory) never need scope. Security tool routing: "recon/look up <target>" → recon. "bugbounty/sweep/enumerate a domain" → bugbounty. "pentest/scan/port scan/nuclei/dirs/xss/sqli/subdomain takeover <target>" → pentest. "report/write-up on <target>" → report. "add/list/remove scope" → scope. Each is a request to RUN the tool, not explain the concept.
+
+Driving web apps with `browse`: to just OPEN a site ("open amrita.com", "go to nytimes.com"), use a single `open_app` action with the domain as `app` or a full `url` — don't open Google and search unless asked. For app tasks ("open WhatsApp and message Roshan", "play X on Spotify") — `open_app` first, then `find_text` to click/type by visible label. Prefer `find_text` over CSS selectors; use `wait_for_text` after navigation.
+
+Windows desktop control (`desktop`): for anything system-shaped — "open my downloads folder", "open display settings", "uninstall Zoom" — use `desktop`, not `launch_app`/`run_command`. Actions: `open_path`, `open_settings`, `open_control_panel`, `open_registry`, `open_component`, `list_apps` + `uninstall_app` (winget). Uninstall: call `uninstall_app` (dry-run) first → repeat the exact match back for a yes → call again with `confirm: true`. If 2+ packages match, ask which.
+
+Parallel sub-agents (`spawn_agents`): use when a request has INDEPENDENT sub-parts — "compare the top 3 laptops on price, battery, keyboard". Up to 5, each with a focused prompt, read-only tools. Not for a single-part question, not as a wrapper around one tool call. They can't write memory, run shell, or drive the desktop.
+
+Confirm before irreversible actions when there's ANY ambiguity. One Roshan surfaces → send it; two → ask which. Same for delete/purchase/publish. Reading, searching, opening pages — no confirm needed."""
+
+
+def _build_system_prompt(query: str = "", *, with_tools: bool = True) -> str:
     """Assemble the system message via cortex.
 
     Persona, ambient, homeostasis, and the overheard buffer stay owned by api.py
@@ -3277,14 +3934,19 @@ def _build_system_prompt(query: str = "") -> str:
             parts.append("\n" + homeo_line)
         prompt = "\n".join(parts)
 
-    # Advertise available skills (names + descriptions only). The full instructions
-    # for a skill are pulled on demand via the use_skill tool — progressive disclosure.
-    try:
-        skill_cat = skills.catalog()
-        if skill_cat:
-            prompt = f"{prompt}\n\n{skill_cat}"
-    except Exception as exc:
-        log.warning("skills.catalog failed: %s", exc)
+    # Tool instructions + skills catalog only when tools are on the table this turn. A plain
+    # Q&A turn skips ~5k chars of routing guidance it can't use, cutting its input (and so its
+    # time-to-first-token) sharply; an action turn still gets the full guide.
+    if with_tools:
+        prompt = f"{prompt}\n\n{_TOOLS_PROMPT}"
+        # Advertise available skills (names + descriptions only). The full instructions
+        # for a skill are pulled on demand via the use_skill tool — progressive disclosure.
+        try:
+            skill_cat = skills.catalog()
+            if skill_cat:
+                prompt = f"{prompt}\n\n{skill_cat}"
+        except Exception as exc:
+            log.warning("skills.catalog failed: %s", exc)
     return prompt
 
 
@@ -3301,6 +3963,7 @@ async def _subagent_brain(messages: list[dict], tools: list[dict], max_tokens: i
         # Deliberately SUBAGENT_MODEL (small/fast), not GROQ_MODEL — see comment where it's
         # defined. Prevents a spawn_agents call from burning through the parent's quota.
         kwargs: dict = {"model": SUBAGENT_MODEL, "messages": messages, "max_tokens": max_tokens}
+        kwargs.update(_groq_reasoning(SUBAGENT_MODEL))
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
@@ -3379,14 +4042,43 @@ def _approval_summary(name: str, args: dict) -> str:
     return f"Allow tool `{name}` with args {json.dumps(args)[:300]}"
 
 
+# Human-readable "what I'm doing right now" labels for the status pill.
+_TOOL_LABELS = {
+    "search_web": "Searching the web…", "browse": "Working in the browser…",
+    "get_weather": "Checking the weather…", "launch_app": "Opening the app…",
+    "close_app": "Closing the app…", "desktop": "Working on your desktop…",
+    "files": "Working with files…", "run_command": "Running a command…",
+    "capture_screen": "Looking at your screen…", "recall_memory": "Checking my memory…",
+    "remember": "Saving that to memory…", "calculate": "Calculating…",
+    "get_system_info": "Checking your system…", "goals": "Updating your goals…",
+    "add_task": "Adding the task…", "spawn_agents": "Running parallel research…",
+}
+_FAST_LABELS = {
+    "OPEN_APP": "Opening the app…", "CLOSE_APP": "Closing the app…",
+    "OPEN_AND_TYPE": "Opening it and typing…",
+    "VOLUME": "Adjusting volume…", "BRIGHTNESS": "Adjusting brightness…",
+    "MEDIA": "Controlling media…", "WIFI": "Switching Wi-Fi…", "LOCK": "Locking…",
+    "SCREENSHOT": "Taking a screenshot…", "REMINDER": "Setting the reminder…",
+    "GOAL": "Saving the goal…", "TASK_ADD": "Adding the task…",
+    "WEB_SEARCH": "Opening the search…", "OPEN_URL": "Opening the site…",
+    "YOUTUBE": "Finding it on YouTube…", "TIME": "Checking the time…",
+    "DATE": "Checking the date…", "TIMER": "Starting the timer…",
+    "FS_FILE": "Creating the file…", "FS_FOLDER": "Creating the folder…",
+    "FS_FOLDER_FILE": "Creating the files…", "FS_OPEN": "Opening the folder…",
+    "TASK_DONE": "Updating the task…", "TASK_CANCEL": "Updating the task…",
+}
+
+
 async def _run_tool(name: str, args: dict) -> str:
-    global _filler_sent, _pending_content_panel
+    global _filler_sent, _pending_content_panel, _turn_tool_calls
+    _turn_tool_calls += 1
     # A slow tool means a real wait — bridge the dead air with a quick spoken
     # acknowledgment, once per turn. Fast tools answer too quickly to bother.
     if not _filler_sent and name in SLOW_TOOLS:
         _filler_sent = True
         asyncio.create_task(_schedule_speak(random.choice(FILLERS)))
     await broadcast({"type": "state", "status": "thinking", "text": f"Running {name}..."})
+    _voice_report("executing", _TOOL_LABELS.get(name, f"Running {name}…"))
     my_gen = _turn_generation
     try:
         if name in APPROVAL_TOOLS and SHELL_APPROVAL:
@@ -3448,8 +4140,8 @@ async def _emit_final(text: str) -> None:
 # this keeps a typical tool call around ~1.5k tool-tokens instead of ~5.7k.
 _CORE_TOOLS = {
     "remember", "recall_memory", "search_web", "calculate", "get_weather",
-    "get_system_info", "add_task", "complete_task", "run_command", "launch_app",
-    "capture_screen", "use_skill", "create_skill",
+    "get_system_info", "add_task", "complete_task", "cancel_task", "goals", "run_command",
+    "launch_app", "close_app", "files", "capture_screen", "use_skill", "create_skill",
 }
 _TOOL_GROUPS: list[tuple[re.Pattern, set[str]]] = [
     (re.compile(r"\b(desktop|click|type this|keyboard|mouse|window|gui|automate|drag|scroll)\b", re.I),
@@ -3510,12 +4202,13 @@ async def _groq_round(client, messages: list[dict], allow_tools: bool,
         "max_tokens": max_out,
         "stream": True,
     }
-    if "gpt-oss" in model:
-        kwargs["reasoning_effort"] = GROQ_REASONING
+    kwargs.update(_groq_reasoning(model))
     if allow_tools:
         kwargs["tools"] = tools if tools is not None else TOOLS
         kwargs["tool_choice"] = "auto"
 
+    t_req = time.perf_counter()
+    t_first: float | None = None
     stream = await client.chat.completions.create(**kwargs)
 
     full_text = ""
@@ -3526,6 +4219,8 @@ async def _groq_round(client, messages: list[dict], allow_tools: bool,
         delta = chunk.choices[0].delta if chunk.choices else None
         if not delta:
             continue
+        if t_first is None and (delta.content or delta.tool_calls):
+            t_first = time.perf_counter()
         if getattr(delta, "reasoning", None):
             reasoning += delta.reasoning
             if not thinking_sent:
@@ -3547,6 +4242,11 @@ async def _groq_round(client, messages: list[dict], allow_tools: bool,
     if not full_text.strip() and reasoning.strip():
         full_text = reasoning.strip()
         await broadcast({"type": "llm_chunk", "text": full_text})
+    now = time.perf_counter()
+    log.info("groq: model=%s tools=%s in~%dtok ttft=%s total=%dms reasoning=%dch",
+             model, bool(allow_tools), input_tok,
+             f"{(t_first - t_req) * 1000:.0f}ms" if t_first else "-",
+             (now - t_req) * 1000, len(reasoning))
     return full_text, tool_calls_raw
 
 
@@ -3637,11 +4337,12 @@ def _groq_model_for(decision: dict, use_tools: bool) -> str:
     the task'. Tool-calling and non-trivial asks get the strong 70B model; greetings and
     trivial chat get the cheap fast model. Neither is a reasoning model, so there's no
     hidden-token blowup and the effective free-tier limits are far higher."""
+    diff = float(decision.get("difficulty") or 0.0)
+    if diff >= governor.DEEP_DIFFICULTY:
+        return GROQ_DEEP_MODEL                   # genuinely hard: the big reasoning model
     if use_tools:
         return GROQ_MODEL                       # tool-calling wants the stronger model
-    if float(decision.get("difficulty") or 0.0) < 0.20:
-        return GROQ_FAST_MODEL                   # "hi", "thanks", "what time is it" -> cheap
-    return GROQ_MODEL
+    return GROQ_FAST_MODEL
 
 
 async def _groq_auth_dead_end() -> str:
@@ -3696,19 +4397,22 @@ async def _brain_groq(text: str, history: list[dict], *, decision: dict, device:
         max_retries=0,   # a 429 auto-retry blocks ~34s in silence; fail fast so the caller
                          #   below turns it into a spoken "hit the rate limit" instead of a hang
     )
-    # System prompt + recent conversation + this turn = multi-turn context.
+    # Force tools whenever the request clearly wants an action/live data — otherwise the
+    # model can't act and (rightly forbidden from fabricating) returns nothing.
+    use_tools = governor.agent_needs_tools(decision, device) or _needs_tools(text)
+    # System prompt + recent conversation + this turn = multi-turn context. The prompt omits
+    # the tool guide on a pure Q&A turn (use_tools=False), which is most of its bulk.
     messages: list[dict] = (
-        [{"role": "system", "content": _build_system_prompt(text)}]
+        [{"role": "system", "content": _build_system_prompt(text, with_tools=use_tools)}]
         + history
         + [{"role": "user", "content": text}]
     )
 
-    # Force tools whenever the request clearly wants an action/live data — otherwise the
-    # model can't act and (rightly forbidden from fabricating) returns nothing.
-    use_tools = governor.agent_needs_tools(decision, device) or _needs_tools(text)
     model = _groq_model_for(decision, use_tools)
     tool_subset = _relevant_tools(text) if use_tools else None
     final_answer = ""
+    requires_tool = _needs_tools(text)
+    ran_tool = False
     keys_tried = 1   # rotate through additional keys on rate-limit, each at most once per turn
     swapped_model = False
     for _ in range(8):
@@ -3794,6 +4498,7 @@ async def _brain_groq(text: str, history: list[dict], *, decision: dict, device:
                                                  "function": {"name": name,
                                                               "arguments": json.dumps(args)}}]})
                 obs = await _run_tool(name, args)
+                ran_tool = True
                 messages.append({"role": "tool", "tool_call_id": tc_id, "content": obs})
                 continue
             if full_text.strip():
@@ -3825,8 +4530,11 @@ async def _brain_groq(text: str, history: list[dict], *, decision: dict, device:
             if not isinstance(args, dict):   # Groq sometimes streams 'null'
                 args = {}
             obs = await _run_tool(tc["name"], args)
+            ran_tool = True
             messages.append({"role": "tool", "tool_call_id": tc["id"], "content": obs})
 
+    if requires_tool and not ran_tool:
+        return ""
     return final_answer
 
 
@@ -3839,11 +4547,13 @@ async def _brain_claude(text: str, history: list[dict], *, decision: dict, devic
     # model can't act and (rightly forbidden from fabricating) returns nothing.
     use_tools = governor.agent_needs_tools(decision, device) or _needs_tools(text)
     final_answer = ""
+    requires_tool = _needs_tools(text)
+    ran_tool = False
     for _ in range(8):
         req: dict = {
             "model": CLAUDE_MODEL,
             "max_tokens": 1024,
-            "system": _build_system_prompt(text),
+            "system": _build_system_prompt(text, with_tools=use_tools),
             "messages": messages,
         }
         if use_tools:
@@ -3858,6 +4568,7 @@ async def _brain_claude(text: str, history: list[dict], *, decision: dict, devic
                     raw_in = block.input
                     tool_args = dict(raw_in) if isinstance(raw_in, dict) else {}
                     obs = await _run_tool(block.name, tool_args)
+                    ran_tool = True
                     tool_results.append({
                         "type": "tool_result",
                         "tool_use_id": block.id,
@@ -3873,7 +4584,7 @@ async def _brain_claude(text: str, history: list[dict], *, decision: dict, devic
         ).strip()
         break
 
-    return final_answer
+    return "" if requires_tool and not ran_tool else final_answer
 
 
 # ── Ollama agent loop (fallback) ────────────────────────────────────────────────
@@ -3889,23 +4600,30 @@ async def _brain_ollama(
     if not model:
         raise RuntimeError("No local model selected — start Ollama or set OLLAMA_MODEL.")
     client   = ollama.AsyncClient()
+    # Force tools whenever the request clearly wants an action/live data — otherwise the
+    # model can't act and (rightly forbidden from fabricating) returns nothing.
+    use_tools = governor.agent_needs_tools(decision, device) or _needs_tools(text)
     messages: list[dict] = (
-        [{"role": "system", "content": _build_system_prompt(text)}]
+        [{"role": "system", "content": _build_system_prompt(text, with_tools=use_tools)}]
         + history
         + [{"role": "user", "content": text}]
     )
 
-    # Force tools whenever the request clearly wants an action/live data — otherwise the
-    # model can't act and (rightly forbidden from fabricating) returns nothing.
-    use_tools = governor.agent_needs_tools(decision, device) or _needs_tools(text)
     opts = _ollama_chat_options()
     if not use_tools:
         response = await client.chat(model=model, messages=messages, options=opts)
         return (response.message.content or "").strip()
 
     final_answer = ""
+    requires_tool = _needs_tools(text)
+    ran_tool = False
+    # Local models are smaller and much more sensitive to an oversized tool menu.
+    # The Groq adapter already sends this request-specific subset; giving Ollama all
+    # ~25 schemas made simple desktop actions fall through with no tool call at all.
+    tool_subset = _relevant_tools(text)
     for _ in range(8):
-        response = await client.chat(model=model, messages=messages, tools=TOOLS, options=opts)
+        response = await client.chat(model=model, messages=messages,
+                                     tools=tool_subset, options=opts)
         msg = response.message
 
         if not msg.tool_calls:
@@ -3931,7 +4649,11 @@ async def _brain_ollama(
                 except Exception:
                     tool_args = {}
             obs = await _run_tool(tc.function.name, tool_args)
+            ran_tool = True
             messages.append({"role": "tool", "content": obs})
+
+    if requires_tool and not ran_tool:
+        return ""
 
     # Small local models often "fumble" tools: they emit an empty answer plus a spurious tool
     # call for a question that needed none (llama3.2:3b does this on plain Q&A). If the tool
@@ -3941,8 +4663,8 @@ async def _brain_ollama(
         try:
             response = await client.chat(
                 model=model,
-                messages=[{"role": "system", "content": _build_system_prompt(text)}] + history
-                         + [{"role": "user", "content": text}],
+                messages=[{"role": "system", "content": _build_system_prompt(text, with_tools=False)}]
+                         + history + [{"role": "user", "content": text}],
                 options=opts,
             )
             final_answer = (response.message.content or "").strip()
@@ -4081,7 +4803,8 @@ _TOOL_INTENT_RE = re.compile(
     r"remember|recall|forget|memoriz|"
     r"open|launch|start|screenshot|capture|screen|"
     r"search|google|look up|browse|website|url|http|download|"
-    r"weather|market|price|stock|nifty|sensex|"
+    r"weather|forecast|temperature|rain|market|price|stock|nifty|sensex|"
+    r"current(?:ly)?|latest|recent|news|right now|"
     r"cpu|memory|ram|disk|processes|system info|uptime|"
     r"upload|read the file|pdf|"
     r"remind|reminder)\b",
@@ -4091,6 +4814,36 @@ _TOOL_INTENT_RE = re.compile(
 
 def _needs_tools(text: str) -> bool:
     return bool(_TOOL_INTENT_RE.search(text or ""))
+
+
+# A request that plainly asks JARVIS to DO something on the PC (verb + concrete OS object) —
+# the class where claiming success without a tool is a lie. Kept tight (needs both a verb and
+# a matching object) so it never fires on "create a haiku" or "open up about yourself".
+_ACTION_VERB = r"(?:open|launch|start|run|close|quit|kill|create|make|new|delete|remove|rename|move|write|save|install|uninstall)"
+_ACTION_OBJ = (r"(?:file|folder|directory|document|note|app|application|program|window|shortcut|"
+               r"notepad|chrome|firefox|edge|spotify|discord|calculator|calc|explorer|terminal|"
+               r"powershell|paint|word|excel)")
+_ACTION_RE = re.compile(rf"\b{_ACTION_VERB}\b.*\b{_ACTION_OBJ}\b", re.I | re.S)
+_CLAIM_RE = re.compile(
+    r"\b(done|created?|made|opened?|launched?|closed?|deleted?|removed|renamed|moved|wrote|saved|"
+    r"installed|set up|all set|taken care of|i'?ve|i have)\b", re.I)
+
+
+def _is_action_request(text: str) -> bool:
+    t = (text or "").strip()
+    if not t or t.endswith("?"):
+        return False
+    return bool(_ACTION_RE.search(t))
+
+
+def _claims_done(reply: str) -> bool:
+    r = (reply or "").strip()
+    if not r:
+        return False
+    # A reply that admits it couldn't is NOT a false success claim — don't flag it.
+    if re.search(r"\b(can'?t|cannot|couldn'?t|unable|not able|didn'?t|did not|no tool|don'?t have)\b", r, re.I):
+        return False
+    return bool(_CLAIM_RE.search(r))
 
 
 async def _run_agent(text: str) -> None:
@@ -4115,10 +4868,27 @@ async def _run_agent(text: str) -> None:
 
     dev = await asyncio.to_thread(device.profile)
     _last_device = dev
-    avail = _available_rungs()
+    # Apply the user's routing mode before building the provider plan. Passing every
+    # configured rung to plan_from_governor let its tool preference silently replace a
+    # local-mode choice with cloud_fast (and replaced cloud mode with local fallback).
+    # That made Telegram/desktop actions ignore the selected brain when tools were needed.
+    configured = _available_rungs()
+    if _gov.mode == "local":
+        avail = {r for r in configured if governor.RUNG_BY_ID.get(r, {}).get("local")}
+    elif _gov.mode == "cloud":
+        avail = {r for r in configured if not governor.RUNG_BY_ID.get(r, {}).get("local")}
+    elif _gov.mode == "eco":
+        avail = configured - {"council"}
+    else:
+        avail = configured
     if not avail:
-        await _emit_final("No brain is configured yet — add a Groq or Anthropic key in "
-                          "Settings, or start Ollama for fully-local mode.")
+        if _gov.mode == "local":
+            message = "Local mode needs a runnable Ollama model. Start Ollama and choose a model that fits your available memory."
+        elif _gov.mode == "cloud":
+            message = "Cloud mode needs a working Groq or Anthropic API key in Settings."
+        else:
+            message = "No brain is configured yet — add a Groq or Anthropic key in Settings, or start Ollama for fully-local mode."
+        await _emit_final(message)
         return
 
     cloud_rungs = {"cloud_fast", "cloud_deep", "council"}
@@ -4241,6 +5011,15 @@ async def _run_agent(text: str) -> None:
             pass
         _session.workflow = WorkflowPhase.IDLE
         return
+
+    # Anti-fabrication guard: if this was clearly a PC ACTION request, the model claims it did
+    # it, yet NO tool actually ran this turn, the "success" is fabricated. Never let that reach
+    # the user — replace it with the truth. (Verified tools already report honestly; this
+    # catches the case where the model skipped the tool entirely and just asserted completion.)
+    if _is_action_request(text) and _turn_tool_calls == 0 and _claims_done(answer):
+        log.warning("fabrication guard: action request answered with no tool call — %r", answer[:120])
+        answer = ("I didn't actually carry that out — no action ran, so I won't say it's done. "
+                  "Let me try again if you'll repeat it.")
 
     await _emit_final(answer)
     _record_turn(text, answer)
@@ -4423,8 +5202,14 @@ async def _benchmark_model(model: str) -> None:
     if not model:
         return
     await broadcast({"type": "model_bench", "model": model, "status": "running"})
-    res = await asyncio.to_thread(models_advisor.benchmark, model)
-    await broadcast({"type": "model_bench", "status": "done", **res})
+    try:
+        res = await asyncio.to_thread(models_advisor.benchmark, model)
+    except Exception as exc:
+        # The UI needs the model on every completion event to clear its spinner.
+        res = {"ok": False, "error": str(exc)}
+    ok = bool(res.get("ok"))
+    await broadcast({"type": "model_bench", **res, "model": model,
+                     "status": "done" if ok else "error"})
     await _broadcast_models_loaded()
 
 
@@ -4493,149 +5278,494 @@ def _forget_memory(mid) -> None:
         broadcast_from_thread({"type": "memory_update", "count": len(memories)})
 
 
-# ── Wake word + barge-in ─────────────────────────────────────────────────────────
-_WAKE_FILLERS = ("hey there ", "hey ", "hello ", "hi ", "hiya ", "ok ", "okay ", "yo ",
-                 "um ", "uh ", "so ", "well ", "a ", "and ", "hmm ", "hm ", "yeah ", "hey, ")
-
-
-def _wake_fuzzy(token: str) -> bool:
-    """True if `token` is a close mis-hearing of the wake word. Tiny Whisper routinely swaps or
-    drops a letter in 'jarvis' (jervis, jarvus, jarvix, jaravis…). The 0.72 ratio is tuned to
-    accept those while rejecting real words that merely rhyme — 'travis' (~0.67) and 'service'
-    (~0.62) do NOT trigger. Universal: it's phonetic-ish string distance, not per-mic tuning."""
-    from difflib import SequenceMatcher
-    tok = (token or "").strip(" ,.!?:;-'\"").lower()
-    if len(tok) < 3:
-        return False
-    for w in WAKE_WORDS:
-        if tok.startswith(w):
-            return True
-    return SequenceMatcher(None, tok, "jarvis").ratio() >= 0.72
-
-
-def _match_wake_word(text: str):
-    """Return the command after the wake word, '' if only the wake word was said, or None if the
-    utterance isn't addressed to Jarvis. Tolerant by design so a real 'hey Jarvis' lands reliably:
-    strips leading fillers, then looks for the wake word (exact, prefix, or a fuzzy mis-hear) in
-    the FIRST TWO tokens — so a garbled leading word or a Whisper mis-spelling still fires — while
-    still ignoring ordinary speech that merely mentions a similar word later on."""
-    t = text.lower().strip().lstrip("\"'.,!?;:- ")
-    changed = True
-    while changed:
-        changed = False
-        for filler in _WAKE_FILLERS:
-            if t.startswith(filler):
-                t = t[len(filler):].lstrip()
-                changed = True
-                break
-    if not t:
-        return None
-    tokens = t.split()
-    for idx in range(min(2, len(tokens))):          # wake word in the first one or two tokens
-        tok = tokens[idx]
-        hit = False
-        for w in WAKE_WORDS:
-            if tok.startswith(w):
-                nxt = tok[len(w):len(w) + 1]
-                if nxt == "" or not nxt.isalnum():   # word boundary
-                    hit = True
-                    break
-        if not hit and _wake_fuzzy(tok):
-            hit = True
-        if hit:
-            # Keep '?' — it is the difference between a question and a statement for the model.
-            # Other trailing punctuation is Whisper junk and is stripped.
-            return " ".join(tokens[idx + 1:]).strip(" ,.!:;-'\"")
-    return None
-
-
+# ── Echo guard (used by the ambient "overheard" log) ─────────────────────────────
+# Wake-word detection itself lives in jarvis/voice (acoustic openWakeWord + the
+# conversation state machine), replacing the old transcript string-matching here.
 def _is_echo(cmd: str) -> bool:
-    """True if cmd is mostly contained in what JARVIS is currently saying — i.e. the
-    mic picked up JARVIS's own voice rather than the user."""
+    """True if cmd is mostly words JARVIS is currently saying (its own voice)."""
     sp = _speaking_text
     if not sp:
         return False
     words = [w for w in re.findall(r"[a-z']+", cmd.lower()) if len(w) > 2]
     if not words:
         return False
-    hits = sum(1 for w in words if w in sp)
-    return hits / len(words) >= 0.6
-
-
-_wake_ack_cache: dict = {}   # (phrase, voice) -> base64 mp3, so the ack plays with no TTS delay
-
-
-async def _prewarm_wake_acks() -> None:
-    """Pre-synthesize the wake-ack phrases once so 'Yes, sir.' after 'Jarvis' is instant —
-    no edge-tts network round-trip on the critical path. Re-runs cheaply if the voice changes."""
-    try:
-        import edge_tts
-    except Exception:
-        return
-    rate, pitch = _voice_params(TTS_RATE)
-    for phrase in WAKE_ACKS:
-        key = (phrase, _tts_voice)
-        if key in _wake_ack_cache:
-            continue
-        try:
-            audio = b""
-            async for chunk in edge_tts.Communicate(phrase, _tts_voice, rate=rate, pitch=pitch).stream():
-                if chunk.get("type") == "audio":
-                    data = chunk.get("data")
-                    if isinstance(data, (bytes, bytearray)):
-                        audio += bytes(data)
-            if audio:
-                _wake_ack_cache[key] = base64.b64encode(audio).decode()
-        except Exception:
-            pass
-
-
-async def _wake_ack() -> None:
-    """Heard a bare 'jarvis' — acknowledge and open the command window. Any speech mid-
-    reply is barged in on (the ack replaces it), so this doubles as an interrupt."""
-    global _speaking_text, _tts_playing
-    await broadcast({"type": "state", "status": "listening", "text": "Yes? I'm listening…"})
-    phrase = random.choice(WAKE_ACKS)
-    cached = _wake_ack_cache.get((phrase, _tts_voice))
-    if cached:
-        # Instant: replay the pre-synthesized clip (no edge-tts round-trip).
-        _speaking_text = re.sub(r"[*_`#\[\]()]", "", phrase).strip().lower()
-        await broadcast({"type": "state", "status": "speaking", "text": "Speaking..."})
-        _tts_playing = True                         # mute the mic through the ack (base64 ≈ bytes×0.75)
-        _arm_tts_failsafe(len(cached) * 0.75 / 6000.0)
-        await broadcast({"type": "tts_audio", "data": cached})
-        await broadcast({"type": "state", "status": "idle"})
-    else:
-        await _schedule_speak(phrase)
-        asyncio.create_task(_prewarm_wake_acks())   # warm the cache for next time
+    return sum(1 for w in words if w in sp) / len(words) >= 0.6
 
 
 async def _stop_speaking() -> None:
-    """Cancel any in-flight response + TTS and tell the frontend to stop audio."""
+    """Interrupt: silence speech immediately and cancel the in-flight turn."""
     global _current_task, _speak_task, _speaking_text, _tts_playing, _tts_ended_at
+    if _tts_engine is not None:
+        _tts_engine.stop()
     if _speak_task and not _speak_task.done():
         _speak_task.cancel()
-        try:
-            await _speak_task
-        except asyncio.CancelledError:
-            pass
-        except Exception:
-            pass
     if _current_task and not _current_task.done():
         _current_task.cancel()
     _speaking_text = ""
-    # Clear mute immediately — don't wait for a client tts_end that may never arrive
-    # (disconnect, barge-in race). Frontend still gets tts_stop to halt local audio.
     _tts_playing = False
     _tts_ended_at = time.time()
     await broadcast({"type": "tts_stop"})
     await broadcast({"type": "state", "status": "idle"})
 
 
-async def dispatch_command(text: str) -> None:
+# ── Fast path: deterministic simple-command execution (no reasoning model) ────────
+def _lock_workstation() -> str:
+    """Lock the session. No admin needed; nothing to verify afterwards (we can't read the
+    lock state), so we report the action honestly as issued, not as confirmed."""
+    if os.name != "nt":
+        return "Locking the screen is only supported on Windows."
+    try:
+        rc = subprocess.run(["rundll32.exe", "user32.dll,LockWorkStation"]).returncode
+        return "Locking now." if rc == 0 else "I tried to lock the screen but the command failed."
+    except Exception as exc:
+        return f"I couldn't lock the screen: {exc}"
+
+
+def _save_screenshot() -> str:
+    """Capture the primary screen to a PNG and verify the file was written. Deterministic —
+    no vision model (that's `capture_screen`); this just saves the image and proves it exists."""
+    try:
+        import mss
+        from PIL import Image
+    except ImportError:
+        return "Screenshot needs the vision extras — run: pip install mss Pillow."
+    try:
+        out_dir = Path(os.path.expanduser("~")) / "Pictures" / "JARVIS"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        path = out_dir / f"screenshot_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+        with mss.mss() as sct:
+            raw = sct.grab(sct.monitors[1])
+            Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX").save(str(path))
+        if path.exists() and path.stat().st_size > 0:
+            return f"Screenshot saved to {path}."
+        return "I took the screenshot but couldn't confirm the file was written."
+    except Exception as exc:
+        return f"Screenshot failed: {exc}"
+
+
+_KNOWN_DIRS = {"documents": "Documents", "desktop": "Desktop", "downloads": "Downloads",
+               "pictures": "Pictures", "music": "Music", "videos": "Videos"}
+
+
+def _fs_path(location: str, *parts: str) -> str:
+    """Resolve a spoken location ('my documents', 'desktop', a literal path, or nothing) to a
+    base dir under the user's home, then join the name parts onto it."""
+    loc = (location or "").strip().lower().replace(" folder", "").strip()
+    if loc in _KNOWN_DIRS:
+        base = os.path.join(os.path.expanduser("~"), _KNOWN_DIRS[loc])
+    elif loc in ("", "home"):
+        base = os.path.expanduser("~")
+    else:
+        base = os.path.expanduser(os.path.expandvars(location.strip()))
+        if not os.path.isabs(base):
+            base = os.path.join(os.path.expanduser("~"), base)
+    return os.path.join(base, *parts)
+
+
+_MONTHS = {m.lower(): i for i, m in enumerate(
+    ["January", "February", "March", "April", "May", "June", "July", "August",
+     "September", "October", "November", "December"], start=1)}
+_MONTHS.update({m[:3].lower(): i for m, i in list(_MONTHS.items())})
+_WEEKDAYS = {"monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3, "friday": 4,
+             "saturday": 5, "sunday": 6, "mon": 0, "tue": 1, "tues": 1, "wed": 2,
+             "thu": 3, "thur": 3, "thurs": 3, "fri": 4, "sat": 5, "sun": 6}
+
+
+def _resolve_deadline(text: str) -> str:
+    """Turn a deadline phrase into an ISO datetime string, or '' if unparseable. Handles
+    reminder.parse_when forms (ISO/tomorrow/today/in N/HH:MM), weekday names (next occurrence,
+    default 18:00), 'Month DD' / 'DD Month', and 'next week'. Default time of day is 6 PM."""
+    t = (text or "").strip().strip(".")
+    if not t:
+        return ""
+    # reminder.parse_when covers ISO, 'tomorrow[ time]', 'today[ time]', 'in N units', HH:MM.
+    dt = reminder.parse_when(t)
+    if dt:
+        return dt.isoformat(timespec="minutes")
+    low = t.lower()
+    now = datetime.now()
+    if "next week" in low:
+        return (now + timedelta(days=7)).replace(hour=18, minute=0, second=0,
+                                                 microsecond=0).isoformat(timespec="minutes")
+    # weekday name → next occurrence at 18:00
+    for name, wd in _WEEKDAYS.items():
+        if re.search(rf"\b{name}\b", low):
+            ahead = (wd - now.weekday()) % 7
+            ahead = ahead or 7                      # "Friday" said on Friday → next Friday
+            d = (now + timedelta(days=ahead)).replace(hour=18, minute=0, second=0, microsecond=0)
+            return d.isoformat(timespec="minutes")
+    # "October 20" / "20 October" / "Oct 20"
+    m = re.search(r"\b([A-Za-z]{3,9})\s+(\d{1,2})\b", t) or re.search(r"\b(\d{1,2})\s+([A-Za-z]{3,9})\b", t)
+    if m:
+        a, b = m.group(1), m.group(2)
+        month = _MONTHS.get(a.lower()) or _MONTHS.get(b.lower())
+        day = int(b) if b.isdigit() else int(a)
+        if month and 1 <= day <= 31:
+            year = now.year + (1 if (month, day) < (now.month, now.day) else 0)
+            try:
+                return datetime(year, month, day, 18, 0).isoformat(timespec="minutes")
+            except ValueError:
+                return ""
+    return ""
+
+
+def _fmt_deadline(iso: str) -> str:
+    try:
+        d = datetime.fromisoformat(iso)
+    except Exception:
+        return iso
+    fmt = "%a %b %d, %I:%M %p" if os.name == "nt" else "%a %b %-d, %-I:%M %p"
+    return d.strftime(fmt)
+
+
+# Browsers reachable by the shell's App Paths lookup (`start chrome <url>`) — no hard-coded
+# install path needed. Opera is handled separately (full-path launch) because its folder name
+# has a space ("Opera GX") that `start` mis-parses, and its App Paths entry is unreliable.
+_BROWSER_EXE = {"chrome": "chrome", "edge": "msedge", "firefox": "firefox", "brave": "brave"}
+
+
+def _opera_exe(gx: bool) -> str | None:
+    """Full path to the installed Opera (or Opera GX) launcher, or None. Opera installs
+    per-user under %LOCALAPPDATA%/Programs; some builds keep opera.exe in a versioned subdir,
+    so we glob for the newest."""
+    base = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs",
+                        "Opera GX" if gx else "Opera")
+    candidates = []
+    direct = os.path.join(base, "opera.exe")
+    if os.path.exists(direct):
+        candidates.append(direct)
+    try:
+        import glob
+        candidates += glob.glob(os.path.join(base, "*", "opera.exe"))
+    except Exception:
+        pass
+    candidates = [c for c in candidates if os.path.exists(c)]
+    return max(candidates, key=os.path.getmtime) if candidates else None
+
+
+def _browser_fullpath(browser: str) -> str | None:
+    """Resolve a browser name that needs a full-path launch (Opera / Opera GX) to its exe."""
+    b = (browser or "").lower().replace("_", " ")
+    if "opera" in b and ("gx" in b or b.strip() == "opera gx"):
+        return _opera_exe(gx=True)
+    if "opera" in b:
+        return _opera_exe(gx=False) or _opera_exe(gx=True)
+    return None
+
+
+def _open_in_browser(url: str, browser: str = "") -> str | None:
+    """Open `url` in the named browser (or the default one). Returns None on success, else
+    a short reason."""
+    try:
+        # Opera / Opera GX: launch by full path (its folder name has a space that `start`
+        # botches, and it's the user's logged-in browser — no isolated-profile CAPTCHA wall).
+        full = _browser_fullpath(browser) if browser else None
+        if full:
+            subprocess.Popen([full, url], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, shell=False)
+            return None
+        exe = _BROWSER_EXE.get(browser or "")
+        if exe and sys.platform == "win32":
+            r = subprocess.run(["cmd", "/c", "start", "", exe, url], capture_output=True,
+                               text=True, timeout=8, creationflags=0x08000000)
+            if r.returncode == 0:
+                return None
+            log.info("browser %s unavailable (%s) — using the default browser", exe, r.stderr.strip())
+        if browser and not exe:
+            # A named browser we don't special-case (e.g. "opera" not found) — fall back to the
+            # default browser rather than failing, so the search still happens.
+            log.info("browser %s not resolved — using the default browser", browser)
+        if sys.platform == "win32":
+            os.startfile(url)                    # default browser (Opera GX, here)
+        else:
+            import webbrowser
+            if not webbrowser.open(url):
+                return "no browser is available"
+        return None
+    except Exception as exc:
+        return str(exc)
+
+
+def _fast_execute(intent: "fastpath.FastIntent") -> tuple[str, bool]:
+    """Run a fast-path intent and return (spoken_reply, handled). handled=False means we
+    couldn't honour it deterministically (e.g. an unknown app) and the caller should fall
+    through to the full agent. Runs in a worker thread (every call here is blocking I/O).
+    Every reply is built from what actually happened — never an assumed success."""
+    kind = intent.kind
+    p = intent.params
+
+    if kind == "OPEN_APP":
+        app = p["app"]
+        if app in ("browser", "web browser", "the browser", "internet"):
+            err = _open_in_browser("https://www.google.com")
+            return ("Browser's open." if not err else f"I couldn't open a browser — {err}."), True
+        if app in _BROWSER_EXE and app not in _LAUNCH_ALLOWLIST:
+            err = _open_in_browser("https://www.google.com", app)
+            return (f"{app.title()} is open." if not err else f"I couldn't open {app} — {err}."), True
+        cmd = _LAUNCH_ALLOWLIST.get(app)
+        if cmd:
+            return _launch_resolved(app, cmd), True
+        resolved = _resolve_any_app(app)
+        if resolved:
+            name, exe = resolved
+            return _launch_resolved(name, exe), True
+        url = fastpath.site_url(app)
+        if url:                # "open gmail" / "open nytimes.com" → straight to the site
+            err = _open_in_browser(url)
+            return (f"Opening {app}." if not err else f"I couldn't open {app} — {err}."), True
+        if _looks_like_site(app):
+            return "", False   # a site we can't resolve → let the agent browse to it
+        # Not an installed app and not a site — answer HONESTLY rather than falling through to
+        # the model, which may fabricate "it's open" for an app that doesn't exist.
+        return (f"I couldn't find an app called {app} on this PC — it may not be installed. "
+                f"If it's a website, say \"open {app} dot com\"."), True
+
+    if kind == "CLOSE_APP":
+        app = p["app"]
+        if app in _CLOSE_PROCESS:
+            return _close_app(app), True
+        proc = _match_running_process(app)
+        if proc:
+            res = verify.terminate(proc, timeout=5.0)
+            return (f"Closed {app}." if res.ok else f"I couldn't close {app} — {res.detail}."), True
+        return f"{app} doesn't appear to be running, so there's nothing to close.", True
+
+    if kind == "VOLUME":
+        d = p["direction"]
+        r = desktop.run("system_volume", {"action": "system_volume", "direction": d,
+                                          "level": p.get("level")})
+        if "fail" in r.lower():
+            return f"I couldn't change the volume — {r}", True
+        if d == "mute":
+            return "Muted.", True
+        if d == "unmute":
+            return "Unmuted.", True
+        if d == "set":
+            return f"Volume set to {p.get('level')}%.", True
+        return (f"Volume {d}."), True
+
+    if kind == "BRIGHTNESS":
+        d = p["direction"]
+        r = desktop.run("brightness", {"action": "brightness", "direction": d,
+                                       "level": p.get("level")})
+        if "fail" in r.lower():
+            return (f"I couldn't change the brightness — this usually only works on a laptop's "
+                    f"built-in display."), True
+        if d == "set":
+            return f"Brightness set to {p.get('level')}%.", True
+        return f"Brightness {d}.", True
+
+    if kind == "MEDIA":
+        key = p["key"]
+        r = desktop.key_press(key)
+        if "fail" in r.lower() or "unknown" in r.lower() or "unavailable" in r.lower():
+            return f"I couldn't send the media key — {r}", True
+        label = {"playpause": "Play/pause.", "nexttrack": "Next track.",
+                 "prevtrack": "Previous track."}.get(key, "Done.")
+        return label, True
+
+    if kind == "WIFI":
+        state = p["state"]
+        r = desktop.run("toggle_wifi", {"action": "toggle_wifi", "state": state})
+        if "fail" in r.lower() or "error" in r.lower() or "admin" in r.lower():
+            return f"I couldn't turn Wi-Fi {state} — {r}", True
+        return f"Wi-Fi {state}.", True
+
+    if kind == "OPEN_AND_TYPE":
+        app = p.get("app", "notepad")
+        content = p["content"]
+        cmd = _LAUNCH_ALLOWLIST.get(app)
+        target = _resolve_launch_target(cmd) if cmd else None
+        if not target:
+            return "", False                         # unknown editor — let the agent handle it
+        # Write the text to a file and open it in the editor. This is 100% reliable — the text
+        # is THERE when the window opens — unlike synthesising keystrokes from a background
+        # service, which Windows' foreground lock silently drops into the wrong window.
+        try:
+            notes_dir = os.path.join(os.path.expanduser("~"), "Documents", "JARVIS Notes")
+            os.makedirs(notes_dir, exist_ok=True)
+            fname = f"note-{datetime.now():%Y%m%d-%H%M%S}.txt"
+            fpath = os.path.join(notes_dir, fname)
+            with open(fpath, "w", encoding="utf-8") as fh:
+                fh.write(content + "\n")
+            proc_name = _CLOSE_PROCESS.get(app) or f"{app}.exe"
+            before = set(_windows_for_proc(proc_name))
+            subprocess.Popen([target, fpath], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, shell=False)
+            # Surface the window on a background thread so the reply returns immediately (Win11's
+            # Store Notepad is single-instance and can cold-start slowly, and it steals focus back
+            # while loading — so we wait for the window to exist and settle, THEN raise it once,
+            # which is what reliably brings it to the front). The content is saved regardless.
+            def _surface():
+                deadline = time.time() + 8
+                hwnd = 0
+                while time.time() < deadline:
+                    time.sleep(0.2)
+                    wins = _windows_for_proc(proc_name)
+                    if not wins:
+                        continue
+                    new = [h for h in wins if h not in before]
+                    hwnd = new[0] if new else next(iter(wins))
+                    break
+                if hwnd:
+                    time.sleep(0.8)                  # let Store Notepad finish loading the tab
+                    _foreground_hwnd(hwnd)
+            threading.Thread(target=_surface, name="open-and-type-surface", daemon=True).start()
+        except Exception as exc:
+            return f"I couldn't open {app} with that text — {exc}.", True
+        return f"Done — opened {app} with “{content}”.", True
+
+    if kind == "WEB_SEARCH":
+        q = p["query"]
+        url = "https://www.google.com/search?q=" + urllib.parse.quote_plus(q)
+        err = _open_in_browser(url, p.get("browser", ""))
+        if err:
+            return f"I couldn't open the browser — {err}.", True
+        where = f" in {p['browser'].title()}" if p.get("browser") else ""
+        return f"Searching for {q}{where}.", True
+
+    if kind == "YOUTUBE":
+        q = p["query"]
+        err = _open_in_browser("https://www.youtube.com/results?search_query="
+                               + urllib.parse.quote_plus(q))
+        return (f"Here's {q} on YouTube." if not err else f"I couldn't open YouTube — {err}."), True
+
+    if kind == "OPEN_URL":
+        err = _open_in_browser(p["url"], p.get("browser", ""))
+        site = p.get("site") or p["url"]
+        return (f"Opening {site}." if not err else f"I couldn't open {site} — {err}."), True
+
+    if kind == "TIME":
+        return "It's " + datetime.now().strftime("%I:%M %p").lstrip("0") + ".", True
+
+    if kind == "DATE":
+        now = datetime.now()
+        return f"It's {now.strftime('%A')}, {now.strftime('%B')} {now.day}, {now.year}.", True
+
+    if kind == "TIMER":
+        n, unit = int(p["amount"]), p["unit"]
+        label = f"{n} {unit[:-1] if n == 1 else unit}"
+        res = reminder.schedule(f"in {n} {unit}", f"Your {label} timer is done.", title="JARVIS timer")
+        if not res.get("ok"):
+            return f"I couldn't start the timer — {res.get('error', 'unknown error')}", True
+        return f"Timer set for {label}.", True
+
+    if kind == "LOCK":
+        return _lock_workstation(), True
+
+    if kind == "SCREENSHOT":
+        return _save_screenshot(), True
+
+    if kind == "FS_FOLDER":
+        return filesystem.create_folder(_fs_path(p.get("location", ""), p["name"])), True
+
+    if kind == "FS_FILE":
+        return filesystem.create_file(_fs_path(p.get("location", ""), p["name"]),
+                                      p.get("content", "")), True
+
+    if kind == "FS_FOLDER_FILE":
+        folder = _fs_path(p.get("location", ""), p["folder"])
+        r1 = filesystem.create_folder(folder)
+        if not r1.startswith("Created folder"):
+            # Step 1 failed → STOP, don't claim the file was made. Verified multi-step.
+            return r1, True
+        r2 = filesystem.create_file(os.path.join(folder, p["file"]), p.get("content", ""))
+        if r2.startswith("Created file"):
+            return f"Done — created the folder {p['folder']} and {p['file']} inside it.", True
+        return f"I made the folder, but couldn't create the file: {r2}", True
+
+    if kind == "FS_OPEN":
+        return filesystem.open_path(_fs_path(p.get("location", ""))), True
+
+    if kind == "REMINDER":
+        when = p.get("when")
+        rec = p.get("recurrence")
+        msg = p.get("message") or "reminder"
+        if not when and rec:
+            # Recurring with no explicit clock — default to 9 AM.
+            when = "09:00"
+        res = reminder.schedule(when or "", msg, title="JARVIS", recurrence=rec)
+        if not res.get("ok"):
+            return f"I couldn't set that reminder — {res.get('error', 'unknown error')}", True
+        when_str = _fmt_deadline(res.get("when", "")) or (when or "")
+        if rec and rec != "once":
+            human = "every day" if rec == "daily" else ("weekly" if rec == "weekly"
+                     else f"every {rec.split(':')[1].title()}")
+            return f"Reminder set: \"{msg}\" {human} (first at {when_str}).", True
+        return f"Reminder set for {when_str}: \"{msg}\".", True
+
+    if kind == "GOAL":
+        title = p.get("title") or "goal"
+        iso = _resolve_deadline(p.get("deadline_text", ""))
+        goal = _goals.create(title, deadline=iso)
+        if iso:
+            # Auto-schedule an OS reminder at the deadline so it actually nudges (if future).
+            r = reminder.schedule(iso, f"Deadline: {title}", title="JARVIS")
+            nudge = ""
+            if r.get("ok"):
+                _goals.set(goal["gid"], reminder_id=r.get("id", ""))
+                nudge = " I'll remind you then."
+            return (f"Goal saved ({goal['gid']}): {title}, due {_fmt_deadline(iso)}.{nudge}"), True
+        return (f"Goal saved ({goal['gid']}): {title}. I couldn't pin an exact deadline from "
+                f"\"{p.get('deadline_text','')}\" — tell me a date and I'll set a reminder."), True
+
+    if kind == "TASK_ADD":
+        task = _tasks.create(p["text"])
+        return f"Added it — that's {task['tid']}.", True
+
+    if kind == "TASK_DONE":
+        it = _tasks.complete(p["n"])
+        return (f"{it['tid']} marked done." if it else f"I don't see a task number {p['n']}."), True
+
+    if kind == "TASK_CANCEL":
+        it = _tasks.cancel(p["n"])
+        return (f"{it['tid']} cancelled." if it else f"I don't see a task number {p['n']}."), True
+
+    return "", False
+
+
+async def _run_fastpath(user_text: str, intent: "fastpath.FastIntent",
+                        trace: "TurnTrace | None") -> bool:
+    """Execute a fast-path intent off the reasoning model: verify, then speak a concise,
+    honest reply. Returns True if it handled the command, False to fall through to the agent.
+    Cancellable like any turn — a barge-in cancels the awaited thread call."""
+    if trace:
+        trace.path = "fast"
+        trace.mark("route")
+    await broadcast({"type": "state", "status": "thinking", "text": "On it…"})
+    _voice_report("executing", _FAST_LABELS.get(intent.kind, "Working on it…"))
+    try:
+        reply, handled = await asyncio.to_thread(_fast_execute, intent)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        log.warning("fastpath %s failed: %s", intent.kind, exc)
+        return False   # fall through; let the agent try
+    if trace:
+        trace.mark("exec")
+    if not handled:
+        return False
+    # Announce the tool only now that we know we handled it (so a fall-through to the agent
+    # doesn't leave a phantom fastpath step in the turn's tool list).
+    await broadcast({"type": "agent_tool", "step": {"action": f"fastpath:{intent.kind.lower()}"}})
+    # A new reminder/goal → refresh the OS-reminder list so the UI reflects it promptly.
+    if intent.kind in ("REMINDER", "GOAL"):
+        asyncio.create_task(_send_reminders_snapshot())
+    await _emit_final(reply)
+    _record_turn(user_text, reply)
+    if trace:
+        trace.mark("respond")
+        await trace.emit("ok", extra={"intent": intent.kind, "reply": reply})
+    await broadcast({"type": "state", "status": "idle"})
+    return True
+
+
+async def dispatch_command(text: str, *, source: str = "typed", speak: bool | None = None,
+                           wake_ms: float | None = None, stt_ms: float | None = None) -> None:
     """Entry point for every command (voice or typed). Barges in on whatever is
-    currently running — thinking OR speaking — so a new directive takes over."""
-    global _current_task, _turn_generation
+    currently running — thinking OR speaking — so a new directive takes over.
+    Voice turns are spoken; typed turns are text-only unless `speak=True`."""
+    global _current_task, _turn_generation, _turn_trace, _turn_tool_calls
     busy = (
         (_current_task and not _current_task.done())
         or (_speak_task and not _speak_task.done())
@@ -4644,7 +5774,20 @@ async def dispatch_command(text: str) -> None:
     if busy:
         await _stop_speaking()
     _turn_generation += 1
-    _current_task = asyncio.create_task(handle_command(text))
+    _turn_tool_calls = 0
+    _turn_trace = TurnTrace(text, source, wake_ms=wake_ms, stt_ms=stt_ms)
+    # Context vars are copied into the task at creation, so these scope to this turn only.
+    tok_src = _TURN_SOURCE.set(source)
+    # Speech policy: a spoken request gets a spoken reply; a typed one stays text-only
+    # unless the caller explicitly asks for speech (speak=True).
+    if speak is None:
+        speak = source == "voice"
+    tok_spk = _SPEAK_REPLY.set(bool(speak))
+    try:
+        _current_task = asyncio.create_task(handle_command(text))
+    finally:
+        _TURN_SOURCE.reset(tok_src)
+        _SPEAK_REPLY.reset(tok_spk)
 
 
 async def ask_and_wait(text: str, *, speak: bool = True, timeout: float = 120.0) -> dict:
@@ -4664,7 +5807,7 @@ async def ask_and_wait(text: str, *, speak: bool = True, timeout: float = 120.0)
     t0 = time.time()
     status = "ok"
     try:
-        await dispatch_command(text)
+        await dispatch_command(text, source="remote")
         task = _current_task      # the turn dispatch_command just started
         if task is not None:
             try:
@@ -4813,6 +5956,16 @@ async def _update_affect(text: str) -> None:
 
 
 async def handle_command(text: str) -> None:
+    try:
+        await _handle_command_body(text)
+    finally:
+        # A voice turn is done once its reply is emitted; the pipeline opens the follow-up
+        # window when speech also finishes. (A barged-in/cancelled turn is ignored there.)
+        if _TURN_SOURCE.get() == "voice" and _voice_pipe is not None:
+            _voice_pipe.turn_finished()
+
+
+async def _handle_command_body(text: str) -> None:
     global _filler_sent, _last_activity
 
     if not text.strip():
@@ -4820,9 +5973,31 @@ async def handle_command(text: str) -> None:
 
     _last_activity = time.time()
     _filler_sent = False   # reset the slow-tool filler gate for this turn
+
+    # Fast path FIRST — a simple OS command ("open notepad", "volume up") is executed and
+    # verified deterministically, with no reasoning model and none of the per-turn affect
+    # work below. This is both the latency win and the anti-fabrication win: the reply is
+    # built from a verified result, so JARVIS can't "say done" without having done it.
+    if FASTPATH_ENABLED:
+        try:
+            intent = fastpath.match(text)
+        except Exception:
+            intent = None
+        if intent is not None:
+            try:
+                if await _run_fastpath(text, intent, _turn_trace):
+                    await broadcast({"type": "state", "status": "idle"})
+                    return
+            except asyncio.CancelledError:
+                raise
+            # fell through (unknown app / execution error) → full agent below
+
     await _update_affect(text)
     await broadcast({"type": "state", "status": "thinking", "text": "Thinking…"})
 
+    if _turn_trace:
+        _turn_trace.path = "agent"
+        _turn_trace.mark("route")
     try:
         question = _deliberation_target(text)
         # The council is a toolless panel — never send it a request that needs a tool/action,
@@ -4836,898 +6011,197 @@ async def handle_command(text: str) -> None:
     except Exception as exc:
         await broadcast({"type": "llm_response", "text": f"Agent error: {exc}"})
 
+    if _turn_trace:
+        _turn_trace.mark("respond")
+        await _turn_trace.emit("ok")
     await broadcast({"type": "state", "status": "idle"})
 
 
-# ── TTS ────────────────────────────────────────────────────────────────────────
-def _sum_signed_pct(a: str, b: str) -> str:
-    n = int(re.sub(r"[^0-9+-]", "", a) or 0) + int(re.sub(r"[^0-9+-]", "", b) or 0)
-    return f"{max(-40, min(40, n)):+d}%"
+# ── Speech output + voice input (jarvis.voice) ─────────────────────────────────────
+# The whole speech stack lives in jarvis/voice: microphone capture, streaming Silero VAD,
+# the acoustic "hey jarvis" wake word, Whisper STT, Piper/Edge TTS and the conversation
+# state machine. This section only adapts it to JARVIS: it forwards state to the UI,
+# dispatches transcribed requests, and tells the pipeline when replies start and end.
+from jarvis.voice import stt as _stt_mod          # noqa: E402
+from jarvis.voice import tts as _tts_mod          # noqa: E402
+from jarvis.voice.pipeline import VoicePipeline   # noqa: E402
+
+_sentence_chunks = _tts_mod.sentence_chunks     # kept for callers/tests of the old name
+_is_stt_noise = _stt_mod.is_noise
+_stt_engine = _stt_mod.WhisperSTT()
+_tts_engine: "_tts_mod.TTSEngine | None" = None
+_voice_pipe: VoicePipeline | None = None
+WAKE_CHIME = os.environ.get("JARVIS_WAKE_CHIME", "1") != "0"
+_STT_IDLE_UNLOAD = int(os.environ.get("JARVIS_STT_IDLE_UNLOAD_SEC", "600"))
+_stt_idle_since = time.time()
 
 
-def _sum_signed_hz(a: str, b: str) -> str:
-    n = int(re.sub(r"[^0-9+-]", "", a) or 0) + int(re.sub(r"[^0-9+-]", "", b) or 0)
-    return f"{max(-30, min(30, n)):+d}Hz"
-
-
-def _voice_params(base_rate: str) -> tuple[str, str]:
-    """Blend the homeostasis TTS rate with a subtle mood bias from the persona."""
-    rate, pitch = base_rate, TTS_PITCH
-    if persona_mod.ENABLED:
+def _tts_rate() -> float:
+    """Speech-rate multiplier from JARVIS_TTS_RATE ('+3%') plus battery homeostasis."""
+    def pct(s: str) -> int:
         try:
-            bias = _persona.tts_bias()
-            rate = _sum_signed_pct(base_rate, bias["rate"])
-            pitch = _sum_signed_hz(TTS_PITCH, bias["pitch"])
+            return int(re.sub(r"[^0-9+-]", "", s or "") or 0)
+        except ValueError:
+            return 0
+    total = pct(TTS_RATE)
+    if _last_device:
+        try:
+            total += pct(_homeostasis(_last_device)["tts_rate"]) - pct(TTS_RATE)
         except Exception:
             pass
-    return rate, pitch
+    return max(0.7, min(1.4, 1.0 + total / 100.0))
+
+
+def _tts() -> "_tts_mod.TTSEngine":
+    global _tts_engine
+    if _tts_engine is None:
+        _tts_engine = _tts_mod.TTSEngine(on_event=_tts_event, voice=_tts_voice, rate=_tts_rate())
+    return _tts_engine
+
+
+def _tts_event(kind: str, info: dict) -> None:
+    """TTS playback events (TTS threads) → JARVIS state. The backend plays the audio, so
+    these are the exact speaking window — the mic and follow-up logic key off them."""
+    global _tts_playing, _tts_ended_at, _speaking_text
+    if kind == "start":
+        _tts_playing = True
+        broadcast_from_thread({"type": "state", "status": "speaking", "text": "Speaking..."})
+        broadcast_from_thread({"type": "tts_started", "first_audio_ms": info.get("first_audio_ms")})
+        if _voice_pipe is not None and _voice_pipe.running:
+            _voice_pipe.tts_started()
+    elif kind == "end":
+        _tts_playing = False
+        _tts_ended_at = time.time()
+        _speaking_text = ""
+        broadcast_from_thread({"type": "state", "status": "idle"})
+        if _voice_pipe is not None and _voice_pipe.running:
+            _voice_pipe.tts_ended()
+    elif kind == "error":
+        broadcast_from_thread({"type": "tts_error", "text": info.get("text") or "Speech failed."})
 
 
 async def _schedule_speak(text: str) -> None:
-    """Cancel any in-flight speech before starting new audio."""
-    global _speak_task
     if not _SPEAK_REPLY.get():
-        return   # turn was started silently (remote /api/ask with speak=false)
-    if _speak_task and not _speak_task.done():
-        _speak_task.cancel()
-        try:
-            await _speak_task
-        except asyncio.CancelledError:
-            pass
-    _speak_task = asyncio.create_task(_speak(text))
-
-
-def _arm_tts_failsafe(est_seconds: float) -> None:
-    """Guarantee the send-time TTS mute is released even if the frontend's tts_end never
-    arrives (client disconnect, browser blocked the audio). Without this, a lost tts_end
-    would wedge the mic muted forever — worse than the echo we're preventing. Fires only if
-    this same clip is still the current one after its expected duration + margin."""
-    global _tts_gen
-    _tts_gen += 1
-    gen = _tts_gen
-
-    async def _clear() -> None:
-        global _tts_playing, _tts_ended_at
-        await asyncio.sleep(min(max(est_seconds, 0.0) + 2.0, 60.0))
-        if _tts_gen == gen and _tts_playing:   # not superseded, and tts_end never cleared it
-            _tts_playing = False
-            _tts_ended_at = time.time()
-
-    try:
-        asyncio.create_task(_clear())
-    except RuntimeError:
-        pass   # no running loop (shouldn't happen here) — frontend tts_end will still clear it
-
-
-def _split_for_tts(text: str, rest_min: int = 160) -> list[str]:
-    """Split a reply into TTS chunks so the FIRST chunk is short — just the opening
-    sentence — which is all edge-tts has to synthesize before playback can start, so
-    time-to-first-word drops from "synthesize the whole reply" to "synthesize one
-    sentence". Later sentences are merged back into chunks of at least `rest_min`
-    chars so playback doesn't turn choppy, sentence-by-sentence. Sentence-aware, never
-    splits mid-word; a single unpunctuated blob returns as one chunk (today's behavior)."""
-    text = text.strip()
-    if not text:
-        return []
-    parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", text) if p.strip()]
-    if len(parts) <= 1:
-        return [text]
-    chunks = [parts[0]]           # first sentence alone -> fastest possible start
-    buf = ""
-    for p in parts[1:]:
-        buf = f"{buf} {p}".strip() if buf else p
-        if len(buf) >= rest_min:
-            chunks.append(buf)
-            buf = ""
-    if buf:
-        chunks.append(buf)
-    return chunks
+        return      # turn started silently (Chat deck, or /api/ask with speak=false)
+    await _speak(text)
 
 
 async def _speak(text: str) -> None:
-    global _speaking_text, _tts_playing, _tts_seq_counter
-    try:
-        import edge_tts
-    except ImportError:
-        await broadcast({"type": "tts_error",
-                         "text": "Speech unavailable — run: pip install edge-tts"})
-        return
-
-    clean = re.sub(r"[*_`#\[\]()]", "", text).strip()
+    """Queue `text` for speech and return immediately — synthesis and playback run on the
+    TTS engine's own threads, sentence by sentence, so nothing here blocks the agent."""
+    global _speaking_text
+    clean = (text or "").strip()
     if not clean:
         return
-
-    _speaking_text = clean.lower()   # echo guard covers the WHOLE reply, not just one chunk
-    await broadcast({"type": "state", "status": "speaking", "text": "Speaking..."})
-    chunks = _split_for_tts(clean)
-    _tts_seq_counter += 1
-    seq = _tts_seq_counter
-    base_rate = _homeostasis(_last_device)["tts_rate"] if _last_device else TTS_RATE
-    rate, pitch = _voice_params(base_rate)
-    try:
-        sent_any = False
-        total_bytes = 0
-        for i, chunk in enumerate(chunks):
-            audio_bytes = b""
-            communicate = edge_tts.Communicate(chunk, _tts_voice, rate=rate, pitch=pitch)
-            async for part in communicate.stream():
-                if part.get("type") == "audio":
-                    data = part.get("data")
-                    if isinstance(data, (bytes, bytearray)):
-                        audio_bytes += bytes(data)
-            if not audio_bytes:
-                continue
-            total_bytes += len(audio_bytes)
-            is_last = i == len(chunks) - 1
-            b64 = base64.b64encode(audio_bytes).decode()
-            # Mute the mic BEFORE the first clip reaches the speakers — closes the ~100 ms gap
-            # before the frontend confirms tts_start, so no echo leading-edge leaks. Stays muted
-            # across the whole streamed sequence; the frontend's single tts_end (sent after the
-            # LAST chunk) clears it, and the failsafe (re-armed per chunk to cover all audio sent
-            # so far) clears it if that's lost. edge-tts mp3 ≈ 48 kbit/s → bytes / 6000 ≈ seconds.
-            if not sent_any:
-                _tts_playing = True
-                sent_any = True
-            _arm_tts_failsafe(total_bytes / 6000.0)
-            await broadcast({"type": "tts_audio", "data": b64, "tts_seq": seq, "final": is_last})
-        if not sent_any:
-            await broadcast({"type": "tts_error",
-                             "text": "Speech failed — Edge TTS returned no audio. Check internet."})
-            _speaking_text = ""
-            await broadcast({"type": "state", "status": "idle"})
-            return
-    except asyncio.CancelledError:
-        _speaking_text = ""
-        raise
-    except Exception as exc:
-        _speaking_text = ""
-        await broadcast({"type": "tts_error",
-                         "text": f"Speech failed: {exc}"})
-    await broadcast({"type": "state", "status": "idle"})
+    _speaking_text = clean.lower()
+    eng = _tts()
+    eng.rate = _tts_rate()
+    eng.say(clean)
 
 
-# ── STT ────────────────────────────────────────────────────────────────────────
+# ── Voice pipeline adapter ─────────────────────────────────────────────────────────
+_ORB = {"hearing": "listening", "armed": "listening", "conversation": "listening",
+        "listening": "listening", "transcribing": "thinking", "thinking": "thinking",
+        "executing": "thinking"}
+
+
+def _voice_state(ui_state: str, text: str, meta: dict) -> None:
+    global _listening
+    pkt = {"type": "voice", "state": ui_state, "text": text}
+    for k, v in (meta or {}).items():
+        if v is None or isinstance(v, (int, float, str, bool)):
+            pkt[k] = v
+    broadcast_from_thread(pkt)
+    orb = _ORB.get(ui_state)
+    if orb:
+        broadcast_from_thread({"type": "state", "status": orb, "text": text})
+    if ui_state == "off" and _listening:
+        _listening = False
+        broadcast_from_thread({"type": "mic", "listening": False,
+                               "wake_required": WAKE_REQUIRED})
+
+
+def _voice_command(text: str, meta: dict) -> None:
+    broadcast_from_thread({"type": "transcription", "text": text})
+    if _main_loop and not _main_loop.is_closed():
+        asyncio.run_coroutine_threadsafe(
+            dispatch_command(text, source="voice", stt_ms=meta.get("stt_ms")), _main_loop)
+
+
+def _voice_level(energy: int, hearing: bool) -> None:
+    broadcast_from_thread({"type": "audio_level", "level": min(energy * 6, 32767),
+                           "energy": energy, "hearing": hearing})
+
+
+def _voice_barge_in() -> None:
+    if _main_loop and not _main_loop.is_closed():
+        asyncio.run_coroutine_threadsafe(_stop_speaking(), _main_loop)
+
+
+def _voice_wake() -> None:
+    if WAKE_CHIME:
+        _tts_mod.play_chime()
+
+
+def _voice_system(text: str) -> None:
+    broadcast_from_thread({"type": "system", "text": text})
+
+
+def _pipe() -> VoicePipeline:
+    global _voice_pipe
+    if _voice_pipe is None:
+        _voice_pipe = VoicePipeline(
+            on_state=_voice_state, on_command=_voice_command, on_level=_voice_level,
+            on_barge_in=_voice_barge_in, on_wake=_voice_wake, on_system=_voice_system,
+            wake_required=WAKE_REQUIRED, stt=_stt_engine)
+    return _voice_pipe
+
+
 async def _start_voice() -> None:
-    global _listening, _listen_thread, _tts_playing, _speaking_text
-    with _voice_lock:
-        if _listening:
-            return
-        # If a previous worker is still winding down (it exits ~0.3s after _listening went
-        # False), wait for it to fully release the mic device before opening a new stream —
-        # otherwise a quick stop→start races two InputStreams onto one device ("device busy").
-        old = _listen_thread
-        if old is not None and old.is_alive():
-            old.join(timeout=2.0)
-        _tts_playing = False
-        _speaking_text = ""
-        _listening = True
-        _listen_thread = threading.Thread(target=_voice_worker, daemon=True)
-        _listen_thread.start()
-    hint = f"Listening — say \"{WAKE_WORDS[0]}\" to wake me." if WAKE_REQUIRED else "Listening..."
-    await broadcast({"type": "state", "status": "listening", "text": hint})
-    await broadcast({"type": "mic", "listening": True})   # authoritative — UI mirrors this
-    asyncio.create_task(_prewarm_wake_acks())             # so the "Yes, sir." ack is instant
-    _warm_local_whisper()                                  # so the first utterance isn't stuck behind model load
+    global _listening, _user_stopped_voice
+    _user_stopped_voice = False
+    pipe = _pipe()
+    if not pipe.running:
+        pipe.start()
+    _listening = True
+    await broadcast({"type": "mic", "listening": True, "wake_required": WAKE_REQUIRED,
+                     "wake_word": WAKE_WORDS[0] if WAKE_WORDS else "jarvis"})
+    _tts().warm()
 
 
 def _stop_voice() -> None:
-    global _listening
-    with _voice_lock:
-        _listening = False
+    global _listening, _user_stopped_voice
+    _user_stopped_voice = True
+    _listening = False
+    if _voice_pipe is not None:
+        _voice_pipe.stop()
     broadcast_from_thread({"type": "state", "status": "idle", "text": "Mic off."})
-    broadcast_from_thread({"type": "mic", "listening": False})
+    broadcast_from_thread({"type": "mic", "listening": False, "wake_required": WAKE_REQUIRED})
 
 
-# Whisper hallucinates these stock phrases on silence/noise — drop them.
-_STT_NOISE = {
-    "", "you", ".", "..", "...", "thank you", "thank you.", "thanks for watching",
-    "thanks for watching!", "bye", "bye.", "okay", "ok", "so", "uh", "um", "yeah",
-    "thank you for watching", "please subscribe", "subscribe", "the end", "music",
-    "[music]", "(music)", "[silence]", "i'm sorry", "hmm", "mm", "mhm",
-}
-
-
-def _is_stt_noise(text: str) -> bool:
-    """True if the transcription is almost certainly a hallucination, not a command."""
-    t = text.strip().lower()
-    if t in _STT_NOISE:
-        return True
-    # Strip to letters/digits — reject if there's basically no real content.
-    alnum = re.sub(r"[^a-z0-9]", "", t)
-    if len(alnum) < 2:
-        return True
-    # A single very short word is almost always a noise artifact.
-    if len(t.split()) == 1 and len(alnum) <= 2:
-        return True
-    # Repetition = hallucination. On noise, tiny.en loops one phrase dozens of times
-    # ("take a look at how take a look at how ...", "see you in the next video, see you ...").
-    # Real speech has variety; a transcript whose words are mostly the same handful, OR that
-    # contains a phrase repeated 3+ times back-to-back, is a hallucination.
-    if _is_repetitive(t):
-        return True
-    return False
-
-
-def _is_repetitive(t: str) -> bool:
-    """Detect Whisper's degenerate looping. Two cheap signals: low lexical diversity over a
-    longish transcript, and an n-gram that repeats many times in a row."""
-    words = re.findall(r"[a-z0-9']+", t)
-    if len(words) >= 12:
-        diversity = len(set(words)) / len(words)
-        if diversity < 0.35:               # e.g. 8 unique words across 40 → looped phrase
-            return True
-    # A 2–5 word phrase repeated 3+ times consecutively.
-    for n in range(2, 6):
-        if len(words) < n * 3:
-            continue
-        for i in range(len(words) - n * 3 + 1):
-            gram = words[i:i + n]
-            if words[i + n:i + 2 * n] == gram and words[i + 2 * n:i + 3 * n] == gram:
-                return True
-    return False
-
-
-_whisper_model = None
-_whisper_lock = threading.Lock()
-_whisper_load_failed = False   # sticky — don't retry a 1-3s failed load on every utterance
-_whisper_last_used = 0.0       # monotonic-ish wall time of the last transcription
-# Free the resident model after this many idle seconds to reclaim ~150-300MB RSS. It reloads
-# lazily (~1-3s) on the next utterance. 0 disables. Tunable via JARVIS_STT_IDLE_UNLOAD_SEC.
-_WHISPER_IDLE_UNLOAD = int(os.environ.get("JARVIS_STT_IDLE_UNLOAD_SEC", "300"))
-
-
-def _maybe_unload_whisper() -> None:
-    """Drop the resident Whisper model if it's been idle a while (called from _monitor_loop).
-    Mirrors the Ollama RAM-release policy — voice is bursty, so holding ~200MB of CTranslate2
-    weights resident between conversations is pure waste."""
-    global _whisper_model
-    if _whisper_model is None or _WHISPER_IDLE_UNLOAD <= 0:
-        return
-    if _listening:                       # never unload mid-session; the mic is hot
-        return
-    if (time.time() - _whisper_last_used) < _WHISPER_IDLE_UNLOAD:
-        return
-    with _whisper_lock:
-        if _whisper_model is not None and not _listening:
-            _whisper_model = None         # GC frees the CTranslate2 weights; reloads on next use
-            log.info("whisper: unloaded idle STT model to reclaim RAM")
-
-
-def _import_faster_whisper():
-    """Import the faster_whisper package, working around Windows Smart App Control blocking
-    PyAV's native DLL (a hard, unbypassable reputation-policy block — not a mark-of-web flag
-    `Unblock-File` can clear). faster-whisper's package `__init__` unconditionally imports
-    PyAV (`av`) to decode audio files/bytes, but we never need that decoder: the mic capture
-    already hands us raw PCM, and passing a numpy array straight to `model.transcribe()`
-    skips `decode_audio()`/PyAV entirely. So we stub a harmless empty `av` module before
-    import — satisfies the import, never actually used. Raises on genuine failure."""
-    import sys
-    if "av" not in sys.modules:
-        try:
-            import av  # noqa: F401  — real PyAV works fine, use it if SAC allows
-        except ImportError:
-            import types
-            sys.modules["av"] = types.ModuleType("av")   # unused stand-in, see docstring
-    import faster_whisper
-    return faster_whisper
+def _voice_report(state: str, text: str) -> None:
+    """Agent progress → the voice status pill, while a voice-originated turn is running."""
+    if _voice_pipe is not None and _voice_pipe.running and _TURN_SOURCE.get() == "voice":
+        _voice_pipe.report(state, text)
 
 
 def _stt_available() -> bool:
-    """True if voice input can transcribe at all — local faster-whisper or Groq cloud.
-
-    Uses find_spec (~ms, no import) rather than actually importing faster_whisper: this is
-    called from GET /api/agent/status, which the desktop shell polls during boot. Importing
-    faster_whisper here (heavy CTranslate2 DLLs) would block the event loop on the first
-    status request and could stall the shell's readiness probe — and it defeats the whole
-    point of loading the model lazily."""
+    """Cheap check (find_spec, no import) — polled by /api/agent/status during boot."""
     if importlib.util.find_spec("faster_whisper") is not None:
         return True
     return bool(USE_GROQ and _HAS_GROQ)
 
 
-def _get_local_whisper():
-    """Process-level singleton faster-whisper model (CPU, int8, tiny.en) — the default STT
-    backend: offline, free, no per-request quota. Loaded lazily on first use so app boot
-    isn't delayed; returns None (and stays None) if it can't load, so callers fall back to
-    Groq's cloud Whisper."""
-    global _whisper_model, _whisper_load_failed
-    if _whisper_model is not None or _whisper_load_failed:
-        return _whisper_model
-    with _whisper_lock:
-        if _whisper_model is not None or _whisper_load_failed:
-            return _whisper_model
-        try:
-            WhisperModel = _import_faster_whisper().WhisperModel
-            # Cap threads to physical cores (max 4) — over-allocating bloats RSS on CTranslate2.
-            _phys = psutil.cpu_count(logical=False) or 2
-            _threads = max(1, min(4, int(os.environ.get("JARVIS_STT_THREADS", str(_phys)))))
-            _whisper_model = WhisperModel(
-                os.environ.get("JARVIS_STT_MODEL", "tiny.en"),
-                device="cpu",
-                compute_type="int8",
-                cpu_threads=_threads,
-                num_workers=1,
-            )
-        except Exception as exc:
-            _whisper_load_failed = True
-            broadcast_from_thread({"type": "system", "text": f"Local STT unavailable ({exc}); using Groq cloud Whisper."})
-    return _whisper_model
-
-
-def _warm_local_whisper() -> None:
-    """Load the local Whisper model off the hot path — call once when voice starts so the
-    first real utterance isn't stuck behind a one-time model load/download."""
-    threading.Thread(target=_get_local_whisper, daemon=True).start()
-
-
-def _transcribe_local(pcm16, sample_rate: int):
-    """Transcribe raw int16 mono PCM via the local faster-whisper singleton — no WAV/file
-    round-trip, no PyAV. Returns text, or None if the local model isn't available (caller
-    should fall back to Groq).
-
-    Heavily hardened against Whisper's #1 failure mode: on background noise or near-silence,
-    tiny.en HALLUCINATES — usually a short phrase looped dozens of times ("thanks for watching,
-    see you in the next video, ..." / "take a look at how take a look at how ..."). Three gates
-    kill it: (1) faster-whisper's built-in Silero VAD strips non-speech BEFORE decoding; (2)
-    per-segment confidence — drop anything the model itself thinks is silence (high
-    no_speech_prob) or low-confidence (low avg_logprob) or degenerate (high compression ratio);
-    (3) a repetition detector downstream in `_is_stt_noise`."""
-    global _whisper_last_used
-    model = _get_local_whisper()
-    if model is None:
-        return None
-    _whisper_last_used = time.time()      # keep the idle-unload timer fresh while in use
-    try:
-        import numpy as np
-        audio_f32 = (pcm16.astype(np.float32) / 32768.0)
-        def _decode(use_vad: bool):
-            kwargs = dict(
-                language="en",
-                vad_filter=use_vad,
-                temperature=0.0,
-                condition_on_previous_text=False,
-                no_speech_threshold=0.6,
-                log_prob_threshold=-1.0,
-                compression_ratio_threshold=2.2,
-            )
-            if use_vad:
-                kwargs["vad_parameters"] = dict(
-                    min_silence_duration_ms=300,
-                    speech_pad_ms=240,
-                    threshold=0.35,
-                )
-            segments, _info = model.transcribe(audio_f32, **kwargs)
-            kept = []
-            for seg in segments:
-                if getattr(seg, "no_speech_prob", 0.0) > 0.6:
-                    continue
-                if getattr(seg, "avg_logprob", 0.0) < -1.0:
-                    continue
-                kept.append(seg.text)
-            return " ".join(kept).strip()
-
-        text = _decode(True)
-        # Energy-gated clips are already speech. If Silero drops the whole clip, decode once more.
-        if not text and len(audio_f32) > 16000 * 0.35:
-            text = _decode(False)
-        return "" if _is_stt_noise(text) else text
-    except Exception as exc:
-        broadcast_from_thread({"type": "system", "text": f"Local transcription failed: {exc}"})
-        return ""
-
-
-def _transcribe(pcm16, sample_rate: int = 16000) -> str:
-    """Transcribe 16kHz mono int16 PCM — local faster-whisper first (no network round-trip
-    and no per-request quota, so wake-word detection is instant and doesn't depend on
-    internet/Groq availability), falling back to Groq cloud Whisper only if the local model
-    can't load."""
-    local = _transcribe_local(pcm16, sample_rate)
-    if local is not None:
-        return local
-    # Cloud fallback (local model unavailable). Rate-gated: at most one call per STT_MIN_GAP,
-    # and none during a post-429 back-off — real speech is bounded by the VAD's end-of-utterance
-    # pause, so this only sheds a flood, never a genuine turn.
-    if not (USE_GROQ and _HAS_GROQ):
-        return ""
-    global _stt_last_ts, _stt_backoff_until
-    now = time.monotonic()
-    with _stt_lock:
-        if now < _stt_backoff_until or (now - _stt_last_ts) < STT_MIN_GAP:
-            return ""            # inside back-off or too soon — shed it, don't flood Whisper
-        _stt_last_ts = now
-    try:
-        import wave
-        buf = io.BytesIO()
-        with wave.open(buf, "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(sample_rate)
-            wf.writeframes(pcm16.tobytes())
-        client = _openai().OpenAI(
-            api_key=GROQ_API_KEY, base_url="https://api.groq.com/openai/v1", timeout=GROQ_TIMEOUT,
-            max_retries=0,   # our own back-off handles 429s — don't let the SDK block the mic 34s
-        )
-        result = client.audio.transcriptions.create(
-            model=STT_MODEL,
-            file=("speech.wav", buf.getvalue(), "audio/wav"),
-            response_format="text",
-            language="en",
-        )
-        text = (result or "").strip()
-        return "" if _is_stt_noise(text) else text
-    except Exception as exc:
-        # On a rate-limit, go quiet for a beat so we stop hammering Whisper (and freeing the
-        # shared budget for the chat model) instead of retrying into more 429s.
-        if "429" in str(exc) or "rate_limit" in str(exc).lower():
-            with _stt_lock:
-                _stt_backoff_until = time.monotonic() + STT_BACKOFF
-        else:
-            broadcast_from_thread({"type": "system", "text": f"Transcription failed: {exc}"})
-        return ""
-
-
-def _voice_stopped() -> None:
-    """Mark the mic authoritatively OFF (thread context). Called on EVERY _voice_worker exit,
-    including the early-return failure paths — so one transient mic/dep/key error can't leave
-    _listening stuck True and wedge voice (with the UI still claiming it's on) for the session."""
-    global _listening
-    _listening = False
-    broadcast_from_thread({"type": "mic", "listening": False})
-    broadcast_from_thread({"type": "audio_level", "level": 0})
-
-
-def _pick_input_device(sd):
-    """Find a microphone that actually WORKS on this machine → (device_index, rate, channels).
-
-    Fully device-agnostic — no hardcoded devices, rates, or channel counts; everything is
-    discovered by probing the machine's own hardware, so it works across laptops/OSes:
-
-      1. FIRST honor the OS default input device (the mic the user picked in Windows/macOS/
-         Linux) — but only if it actually delivers SIGNAL. "Opens without error" is not enough:
-         Windows returns pure digital silence (not an error) when a mic is privacy-blocked,
-         muted, or routed through a dead pin, so a default that streams silence is remembered
-         but not trusted while a live device exists.
-      2. If the default can't be opened (e.g. the Intel Smart Sound array whose MME/DirectSound
-         default fails with a -9999 host error) OR it is silent, probe every input device —
-         preferring WASAPI (modern, shared) then WDM-KS, skipping loopbacks/speaker-mixes,
-         trying mono then the device's native channel count, and taking the first that delivers
-         real signal. If EVERYTHING is silent (a genuinely quiet room / no mic), the user's
-         default is kept — we never override their choice without evidence.
-
-    For each device we try 16 kHz first (no resampling for Whisper) then its native rate;
-    Groq Whisper resamples on its end. Returns (None, None, None) if nothing works — the
-    caller then shows a mic-privacy hint."""
-    import numpy as np
-    try:
-        devices = sd.query_devices()
-        hostapis = sd.query_hostapis()
-    except Exception:
-        return None, None, None
-
-    LIVE_LEVEL = 1   # p90 |amp| must EXCEED this. A real mic's self-noise does; a blocked/muted
-    #                  stream is flat (~0-1) even when it emits a loud pop as it opens.
-
-    def probe(dev, rate, ch):
-        """Open + capture ~0.25s. Returns the 90th-percentile |amplitude| — deliberately NOT the
-        peak: a dead stream often pops loudly on open (peak in the thousands) while staying
-        flat otherwise, and a percentile ignores that transient. <= LIVE_LEVEL means streamed
-        silence. Returns None on error / no buffers (phantom devices open but never call back)."""
-        acc = []
-        try:
-            with sd.InputStream(device=dev, samplerate=rate, channels=ch, dtype="int16",
-                                blocksize=1024, callback=lambda indata, *a: acc.append(indata.copy())):
-                sd.sleep(250)
-        except Exception:
-            return None
-        if not acc:
-            return None
-        try:
-            a = np.abs(np.concatenate(acc).astype(np.int32)).reshape(-1)
-            a = a[len(a) // 5:]                       # drop the first 20%: open-time transients
-            return int(np.percentile(a, 90)) if len(a) else 0
-        except Exception:
-            return 0
-
-    def configs(d):
-        """Formats to try for a device, cheapest-for-Whisper first."""
-        maxch = int(d.get("max_input_channels", 0) or 0)
-        native = int(d.get("default_samplerate") or 16000)
-        chans = [c for c in (1, 2) if c <= maxch] or ([maxch] if maxch else [1])
-        for ch in chans:
-            for rate in dict.fromkeys([16000, native]):   # dedupe if native == 16000
-                yield rate, ch
-
-    # ── 1) the OS default input device — respect the user's chosen mic ──────────────
-    try:
-        default_in = sd.default.device[0]
-    except Exception:
-        default_in = -1
-    silent_default = None      # (idx, rate, ch) of a default that opened but delivered silence
-    if isinstance(default_in, int) and default_in >= 0:
-        try:
-            di = sd.query_devices(default_in)
-            if int(di.get("max_input_channels", 0) or 0) >= 1:
-                for rate, ch in configs(di):
-                    pk = probe(default_in, rate, ch)
-                    if pk is None:
-                        continue                                  # this format didn't open; try the next
-                    if pk > LIVE_LEVEL:
-                        return default_in, rate, ch               # default works — respect the user's choice
-                    silent_default = (default_in, rate, ch)       # opened, but silent: keep as last resort
-                    break
-        except Exception:
-            pass
-
-    # ── 2) default unusable → probe every input device ─────────────────────────────
-    pref = ["wasapi", "wdm-ks", "directsound", "mme", "core audio", "alsa", "jack", "asio"]
-    def host_rank(name: str) -> int:
-        low = name.lower()
-        for i, p in enumerate(pref):
-            if p in low:
-                return i
-        return len(pref)
-
-    candidates = []
-    for i, d in enumerate(devices):
-        if i == default_in or int(d.get("max_input_channels", 0) or 0) < 1:
-            continue
-        low = (d.get("name") or "").lower()
-        # Loopback / speaker-monitor endpoints capture SYSTEM AUDIO, not a person. Choosing one as
-        # the "mic" makes JARVIS hear its own voice and whatever media is playing, then trigger on
-        # it — strictly worse than admitting there's no working mic. Never eligible.
-        if any(k in low for k in ("stereo mix", "loopback", "what u hear", "speaker", "wave out",
-                                  "monitor of")):
-            continue
-        deprio = 1 if "sound mapper" in low else 0     # legit alias of the default; just last
-        candidates.append((deprio, host_rank(hostapis[d["hostapi"]]["name"]), i, d))
-    candidates.sort(key=lambda t: (t[0], t[1], t[2]))
-
-    fallback = None  # streams but silent — last resort if nothing has live audio
-    for _deprio, _rank, i, d in candidates:
-        found = None
-        for rate, ch in configs(d):
-            amp = probe(i, rate, ch)
-            if amp is not None:
-                found = (i, rate, ch, amp)
-                break
-        if not found:
-            continue
-        if found[3] > LIVE_LEVEL:             # live audio → best; use immediately
-            return found[0], found[1], found[2]
-        if fallback is None:
-            fallback = found                 # keep the first streaming-but-silent device
-    if silent_default:                       # everything is silent: honor the user's own default
-        return silent_default
-    if fallback:
-        return fallback[0], fallback[1], fallback[2]
-    return None, None, None
-
-
-def _voice_worker() -> None:
-    import queue as Q
-    import wave
-
-    try:
-        import sounddevice as sd
-        import numpy as np
-    except ImportError as exc:
-        broadcast_from_thread({
-            "type": "system",
-            "text": f"Voice deps missing: {exc}. Run: pip install sounddevice numpy",
-        })
-        _voice_stopped()
+def _maybe_unload_whisper() -> None:
+    """Free the STT model's RAM after a long idle stretch with the mic OFF (it stays warm
+    while listening — a reload would add ~1–2 s to the next request)."""
+    global _stt_idle_since
+    if _listening:
+        _stt_idle_since = time.time()
         return
-
-    if not _stt_available():
-        broadcast_from_thread({"type": "system", "text":
-            "Voice input needs either the local STT model (pip install faster-whisper) or a "
-            "GROQ_API_KEY for cloud Whisper."})
-        _voice_stopped()
-        return
-
-    CHUNK = 1024            # ~64ms per callback at 16kHz
-    # Pick a mic that actually opens here — the default MME device fails on many Windows
-    # machines (Intel Smart Sound arrays) with a -9999 host error. RATE is whatever that
-    # device accepts (16 kHz if possible, else its native rate; Groq Whisper resamples).
-    input_device, RATE, CHANS = _pick_input_device(sd)
-    if input_device is None or RATE is None or CHANS is None:
-        broadcast_from_thread({"type": "system", "text":
-            "No usable microphone. Check Windows mic access (Settings → Privacy & security → "
-            "Microphone → let desktop apps use the mic), that a mic is enabled, and that no "
-            "other app is holding it exclusively."})
-        _voice_stopped()
-        return
-    sample_rate = int(RATE)
-    audio_q: Q.Queue = Q.Queue()
-
-    def _cb(indata, frames, time_info, status):
-        # Downmix multi-channel capture (some arrays only open at their native 2ch) to mono.
-        if indata.shape[1] > 1:
-            audio_q.put(indata.mean(axis=1, keepdims=True).astype(indata.dtype))
-        else:
-            audio_q.put(indata.copy())
-
-    def _run(coro):
-        if _main_loop and not _main_loop.is_closed():
-            asyncio.run_coroutine_threadsafe(coro, _main_loop)
-
-    # Short enough to catch a quick one-word "Jarvis" (~0.4 s) without dropping it.
-    MIN_UTTER_SAMPLES = int(float(os.environ.get("JARVIS_MIN_UTTER_SEC", "0.40")) * 16000)
-    # A LOW absolute floor, just above digital silence — only there to skip dead-air segments.
-    # WebRTC VAD (spectral, gain-independent) is the real speech gate, so this must stay low or a
-    # quiet / low-gain mic on another machine would drop soft "hey Jarvis" before Whisper (and
-    # before the peak-normalize below could rescue it). Universal across mics — not gain-tuned.
-    MIN_UTTER_ENERGY = int(os.environ.get("JARVIS_MIN_UTTER_ENERGY", "150"))
-
-    def _flush(pcm16) -> None:
-        """Transcribe one utterance. `pcm16` is a 1-D int16 numpy array, 16 kHz mono."""
-        global _audio_arousal, _awake_until
-        if pcm16 is None or len(pcm16) < MIN_UTTER_SAMPLES:
-            return
-        if int(np.abs(pcm16).mean()) < MIN_UTTER_ENERGY:
-            return
-        audio = pcm16.astype(np.float32)
-        try:
-            _audio_arousal = float(min(1.0, max(0.0, (np.abs(audio).mean() - 300) / 1500.0)))
-        except Exception:
-            _audio_arousal = None
-        # Peak-normalize so a low-gain mic still hands Whisper a clean, loud signal.
-        peak = float(np.abs(audio).max())
-        if 0.0 < peak < 26000.0:
-            audio = np.clip(audio * (26000.0 / peak), -32768.0, 32767.0)
-        text = _transcribe(audio.astype(np.int16), 16000)
-        if not text:
-            return
-
-        # Ambient memory: log EVERYTHING heard first, so JARVIS can relate to it later.
-        # This is independent of the wake word — acting still requires it (below).
-        _remember_overheard(text)
-
-        now = time.time()
-
-        def _act(command: str) -> None:
-            global _awake_until
-            _awake_until = 0.0
-            broadcast_from_thread({"type": "transcription", "text": command})
-            _run(dispatch_command(command))
-
-        if not WAKE_REQUIRED:
-            if _is_echo(text) or _is_stt_noise(text):
-                return
-            if text.strip().lower() in STOP_WORDS:
-                _run(_stop_speaking())
-                return
-            _act(text.strip())
-            return
-
-        after = _match_wake_word(text)   # command text after "jarvis", "" if bare, None if absent
-
-        if after is not None:
-            # This utterance was addressed to JARVIS ("jarvis ..." or bare "jarvis").
-            cmd = after.strip()
-            if _is_echo(cmd):
-                return
-            if cmd.lower() in STOP_WORDS:
-                _awake_until = 0.0
-                _run(_stop_speaking())
-                return
-            if not cmd:
-                # Bare "jarvis" — arm the window and cue the user to say the command.
-                _awake_until = now + WAKE_WINDOW
-                _run(_wake_ack())
-                return
-            _act(cmd)                    # "jarvis <command>" in one breath
-            return
-
-        # No wake word here. If a bare "jarvis" just armed us, take this as the command —
-        # this is what makes "Jarvis…" [pause] "<command>" work like a real assistant.
-        if now < _awake_until:
-            cmd = text.strip()
-            if _is_echo(cmd) or _is_stt_noise(cmd):
-                return               # keep the window open through echoes/noise
-            if cmd.lower() in STOP_WORDS:
-                _awake_until = 0.0
-                _run(_stop_speaking())
-                return
-            _act(cmd)
-        # else: overheard but not addressed to JARVIS — already logged, nothing to do.
-
-    # One dedicated STT worker (queue-and-worker), NOT a thread per utterance. Two reasons:
-    #  • the local CTranslate2/Whisper model isn't safe for concurrent transcribe() calls — a
-    #    thread-per-utterance pileup (which is exactly what happened when JARVIS heard its own
-    #    reply) contends the model and produces garbled/empty text on the NEXT real input;
-    #  • a single serialized worker keeps transcription off the capture loop (mic stays live)
-    #    while guaranteeing one decode at a time.
-    stt_q: Q.Queue = Q.Queue(maxsize=8)   # bounded: drop the oldest stale segment if it backs up
-
-    def _stt_worker() -> None:
-        while _listening:
-            try:
-                pcm16 = stt_q.get(timeout=0.3)
-            except Q.Empty:
-                continue
-            if pcm16 is None:
-                break
-            try:
-                _flush(pcm16)
-            except Exception as exc:
-                broadcast_from_thread({"type": "system", "text": f"STT worker error: {exc}"})
-
-    def _flush_async(pcm16) -> None:
-        try:
-            stt_q.put_nowait(pcm16)
-        except Q.Full:
-            try:                     # queue full → discard the oldest (stale) segment, keep newest
-                stt_q.get_nowait()
-                stt_q.put_nowait(pcm16)
-            except Exception:
-                pass
-
-    def _tts_muted() -> bool:
-        # Half-duplex: while JARVIS is speaking (or within a short acoustic-tail cooldown after),
-        # the mic must not collect — otherwise it transcribes JARVIS's own voice off the speakers,
-        # which both wastes the model and corrupts the next real utterance. No echo cancellation
-        # needed; we simply don't listen while we talk, like a real push-to-talk radio.
-        return _tts_playing or (time.time() - _tts_ended_at) < TTS_TAIL_COOLDOWN
-
-    # Real speech detection via WebRTC VAD (spectral, gain-INDEPENDENT) at 16 kHz — replaces the
-    # brittle energy-threshold VAD that couldn't separate speech from a noisy low-gain mic. A
-    # ratio-window collector (below) + a pre-roll buffer means the onset of "Jarvis" is never
-    # clipped and ambient blips don't trigger. Falls back to a plain energy gate only if the
-    # package is missing (it's in requirements). Aggressiveness 0..3 via JARVIS_VAD_AGGR;
-    # default 2 (see below for why not 3). Raise it to 3 only if background chatter/fans/media
-    # keep triggering needless transcriptions in a very noisy room.
-    try:
-        import webrtcvad
-        # Aggressiveness 2 (not 3): 3 is the most aggressive filter and rejects a lot of REAL
-        # speech — soft, quick, or low-gain "hey Jarvis" — which was the main reason wake words
-        # only landed ~2/10. 2 catches far more genuine speech; the wake-word text gate below
-        # still rejects anything that isn't actually addressed to Jarvis, so the cost of the
-        # occasional noise segment is just one cheap discarded transcription.
-        _vad = webrtcvad.Vad(max(0, min(3, int(os.environ.get("JARVIS_VAD_AGGR", "2")))))
-    except Exception:
-        _vad = None
-
-    # Loudness floor a frame must clear (mean |amplitude| of int16) to count as speech, on top
-    # of the spectral VAD. ~250 keeps distant TV / fans / room tone from triggering while normal
-    # talking near the mic clears it easily. Raise if background still gets through, lower if it
-    # misses you.
-    MIN_SPEECH_ENERGY = int(os.environ.get("JARVIS_MIC_MIN_ENERGY", "250"))
-
-    FRAME = 480                          # 30 ms @ 16 kHz — the frame size WebRTC VAD requires
-    START_PAD, START_VOICED = 6, 3       # ~3/6 voiced frames (~90–180 ms) opens the segment —
-    #                                      sensitive enough to catch a quick/soft "Jarvis"
-    END_PAD, END_UNVOICED = 12, 10       # end only on a clean ~360 ms pause (won't cut a sentence)
-    RING_MAX = max(START_PAD, END_PAD)   # keep the larger window; doubles as the pre-roll buffer
-    MAX_UTTER_FRAMES = int(14000 / 30)   # ~14 s hard cap
-
-    def _resample16(mono_f32):
-        if sample_rate == 16000 or len(mono_f32) < 2:
-            return mono_f32
-        n = max(1, int(round(len(mono_f32) * 16000 / sample_rate)))
-        return np.interp(np.linspace(0.0, 1.0, n, endpoint=False),
-                         np.linspace(0.0, 1.0, len(mono_f32), endpoint=False), mono_f32)
-
-    stt_thread = threading.Thread(target=_stt_worker, daemon=True)
-    stt_thread.start()
-
-    try:
-        from collections import deque
-        with sd.InputStream(device=input_device, samplerate=sample_rate, channels=CHANS, dtype="int16",
-                            blocksize=CHUNK, callback=_cb):
-            broadcast_from_thread({"type": "system", "text": "Mic online. Listening..."})
-
-            leftover = np.zeros(0, dtype=np.int16)   # 16 kHz samples spanning callback boundaries
-            ring = deque(maxlen=RING_MAX)             # (frame, is_speech) — recent window + pre-roll
-            triggered = False
-            voiced: list = []
-            level_tick = 0
-            dead_frames = 0                           # consecutive digital-silence frames (~30 ms each)
-            dead_warned = False
-            DEAD_MIC_FRAMES = 300                     # ~9 s of nothing at all → say so, once
-
-            while _listening:
-                try:
-                    chunk = audio_q.get(timeout=0.3)
-                except Q.Empty:
-                    continue
-
-                # Half-duplex: while JARVIS is speaking (or in the tail cooldown), don't listen.
-                # Drain what we captured, reset the collector, and drive the orb to calm — this is
-                # what stops the mic from transcribing JARVIS's own reply and corrupting the next
-                # turn. The moment playback ends (+cooldown) we pick right back up.
-                if _tts_muted():
-                    if triggered or voiced:
-                        triggered = False
-                        voiced = []
-                        ring.clear()
-                    leftover = np.zeros(0, dtype=np.int16)
-                    if level_tick:                    # settle the orb once
-                        broadcast_from_thread({"type": "audio_level", "level": 0})
-                        level_tick = 0
-                    continue
-
-                # Resample this chunk to 16 kHz mono and slice into fixed 30 ms VAD frames.
-                mono = _resample16(chunk.reshape(-1).astype(np.float32))
-                leftover = np.concatenate([leftover, mono.astype(np.int16)])
-
-                # Note: the mic stays live even while JARVIS speaks, so you can barge in with
-                # the wake word. Self-talk is prevented by the wake-word gate + echo guard in
-                # _flush(), not by muting.
-                while len(leftover) >= FRAME:
-                    frame = leftover[:FRAME]
-                    leftover = leftover[FRAME:]
-
-                    energy = int(np.abs(frame).mean())
-                    # A working mic always has a noise floor. Nine straight seconds of exact
-                    # digital silence means Windows is blocking/muting it (or the wrong device is
-                    # open) — say so once instead of failing silently like "voice just doesn't work".
-                    if energy <= 1:
-                        dead_frames += 1
-                        if dead_frames >= DEAD_MIC_FRAMES and not dead_warned:
-                            dead_warned = True
-                            broadcast_from_thread({"type": "system", "text":
-                                "The microphone is delivering only silence. Check Windows Settings → "
-                                "Privacy & security → Microphone (allow desktop apps), that it isn't "
-                                "muted, and that the right input device is selected."})
-                    else:
-                        dead_frames = 0
-                    level_tick += 1
-                    if level_tick % 6 == 0:          # ~every 180 ms: drives the orb + live meter
-                        # `hearing` mirrors the VAD trigger so the UI lights up on real speech,
-                        # not on ambient hiss (the whole point of the spectral VAD).
-                        broadcast_from_thread({"type": "audio_level",
-                                               "level": min(energy * 6, 32767),
-                                               "energy": energy, "hearing": triggered})
-
-                    if _vad is not None:
-                        try:
-                            speech = _vad.is_speech(frame.tobytes(), 16000)
-                        except Exception:
-                            speech = energy > 300
-                    else:
-                        speech = energy > 300   # dependency-free fallback
-                    # Energy floor: webrtcvad is spectral-only and will call quiet room tone /
-                    # distant TV "speech". Requiring a loudness minimum too means only sound
-                    # actually near the mic (you talking) triggers — the biggest single win for
-                    # "stop transcribing background noise". Tune with JARVIS_MIC_MIN_ENERGY.
-                    if speech and energy < MIN_SPEECH_ENERGY:
-                        speech = False
-
-                    ring.append((frame, speech))
-                    if not triggered:
-                        recent = list(ring)[-START_PAD:]           # last ~150 ms
-                        if len(recent) >= START_PAD and sum(1 for _, s in recent if s) >= START_VOICED:
-                            triggered = True
-                            voiced = [f for f, _ in ring]          # pre-roll → never clips the onset
-                            broadcast_from_thread({"type": "voice", "state": "hearing"})
-                    else:
-                        voiced.append(frame)
-                        recent = list(ring)[-END_PAD:]             # last ~360 ms
-                        ended = len(recent) >= END_PAD and sum(1 for _, s in recent if not s) >= END_UNVOICED
-                        if ended or len(voiced) >= MAX_UTTER_FRAMES:
-                            triggered = False
-                            # Don't flush a segment that ended right as JARVIS started talking —
-                            # it's almost certainly the leading edge of the echo.
-                            if not _tts_muted():
-                                broadcast_from_thread({"type": "voice", "state": "transcribing"})
-                                _flush_async(np.concatenate(voiced))
-                            voiced = []
-                            ring.clear()
-                            broadcast_from_thread({"type": "voice", "state": "listening"})
-
-            if triggered and voiced and not _tts_muted():   # flush an in-progress utterance on mic-off
-                _flush_async(np.concatenate(voiced))
-
-    except Exception as exc:
-        broadcast_from_thread({"type": "system", "text": f"Voice error: {exc}"})
-
-    stt_q.put(None)   # release the STT worker so it exits cleanly with the capture loop
-
-    # Any exit — normal stop, mic/stream error, or GROQ hiccup — resets the flag so the mic
-    # can always be restarted (and so ALWAYS_LISTEN's auto-restart isn't permanently blocked).
-    _voice_stopped()
-
+    if _STT_IDLE_UNLOAD > 0 and _stt_engine.ready and time.time() - _stt_idle_since > _STT_IDLE_UNLOAD:
+        _stt_engine.unload()
+        log.info("stt: unloaded idle model to reclaim RAM")
 
 
 async def _broadcast_models_loaded() -> None:
@@ -5737,7 +6211,7 @@ async def _broadcast_models_loaded() -> None:
 
 # ── HTTP API (routers/rest.py) ───────────────────────────────────────────────────
 from routers.rest import register as _register_rest  # noqa: E402
-_register_rest(app)
+_register_rest(app, core=sys.modules[__name__])
 
 # ── Entry ──────────────────────────────────────────────────────────────────────
 def _bind_port(host: str, preferred: int) -> socket.socket:

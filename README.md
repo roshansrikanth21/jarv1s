@@ -47,6 +47,7 @@ You interact through an Electron app with several UI decks (Prime, Stark, Comman
   - [Tools](#tools)
   - [Skills](#skills)
   - [OpenClaw](#openclaw)
+  - [Telegram bot (direct)](#telegram-bot-direct)
   - [Optional: Docker pentest image](#optional-docker-pentest-image)
   - [Repository layout](#repository-layout)
   - [Development checks](#development-checks)
@@ -59,7 +60,7 @@ You interact through an Electron app with several UI decks (Prime, Stark, Comman
 
 | Area | Maturity | What’s in the tree |
 | --- | --- | --- |
-| Voice (VAD → STT → wake → TTS) | **Beta** | `webrtcvad-wheels` / energy gate; local `faster-whisper`; Groq Whisper fallback; Edge TTS |
+| Voice (VAD → STT → wake → TTS) | **Beta** | `webrtcvad-wheels`; local `faster-whisper` (`base.en`); Groq Whisper fallback; Microsoft Edge neural TTS |
 | Governor routing | **Beta** | Lattice + LinUCB (`jarvis/cognition/governor.py`) |
 | Cortex memory | **Beta** | SQLite WAL + optional Chroma; WordHash embeddings if Ollama embed model missing |
 | Desktop / OS control | **Beta** | Windows-oriented (`desktop.py`) |
@@ -278,6 +279,30 @@ Without any cloud key **and** without Ollama models, the process can still boot,
 
 ---
 
+## Command execution (fast path + verification)
+
+Simple OS commands skip the reasoning model entirely. A deterministic router (`jarvis/act/fastpath.py`) turns phrases like *open notepad*, *close chrome*, *volume up*, *set brightness to 60*, *mute*, *next track*, *lock my pc*, *take a screenshot*, *turn wifi off* into a concrete action that is executed and then **verified** before JARVIS replies:
+
+- **Launching** polls for the real process (`jarvis/act/verify.py`) and only says *“Opened Notepad.”* once it's actually running — otherwise it says it couldn't confirm, or that the app isn't installed. It never claims success on a bare `Popen`.
+- **Closing** (`close_app` tool) terminates the process and confirms it's gone before saying *“Closed Chrome.”*; if nothing was running it says so.
+- Anything the fast path can't do honestly (an app that isn't installed, a website, a real question) either gets a truthful *“I couldn't find …”* or falls through to the full agent. The model is instructed never to report an action as done unless a tool returned success, and that it has no email/SMS/call/payment tools.
+
+This is both the latency win (simple commands finish in well under a second instead of a multi-second model round-trip) and the anti-fabrication win (the reply is built from a verified result). Set `JARVIS_FASTPATH=0` to route everything through the agent.
+
+**Files, verified.** The `files` tool (and the fast path) create/open/delete files and folders and confirm the real filesystem state before reporting. Multi-step requests run one verified step at a time and stop honestly on failure — "create a folder called ProjectX in my documents and a file readme.txt in it with …" makes the folder, verifies it, then the file, and only then says done. Because these go through the deterministic fast path, they work even when the cloud model is rate-limited. `delete` is confirm-gated.
+
+**Fabrication guard.** As a backstop, if a request was clearly a PC action, the agent ran **no** tool, yet the reply claims it did something ("Done", "Created…"), JARVIS replaces that with the truth ("I didn't actually carry that out") instead of letting a false success through. Verified tools already report honestly; this catches the case where the model skips the tool and just asserts completion.
+
+**Mic auto-recovery.** If the audio stream drops mid-session (device unplugged, grabbed exclusively, driver glitch), the voice supervisor re-probes the microphone and restarts the session with backoff — no app restart, no reconnect needed — up to `JARVIS_VOICE_MAX_RECONNECT` tries (default 6). An explicit mic-off is never auto-recovered.
+
+**Debug mode.** With `JARVIS_DEBUG=1` (or the UI toggle) every turn emits a `debug_trace` with per-stage timings — `stt`, `route`, `exec`, `verify`, `respond`, `total` — to the ops console, and the same breakdown is logged at INFO (`[trace] …`). Use it to find the real bottleneck before optimizing.
+
+**Tasks.** The task queue is backend-owned state (`jarvis/session/tasks.py`), not UI state — it survives a deck switch and reads the same from every view. Each task has a stable, never-reused id (`TASK-001`, `TASK-002`, …) and a real lifecycle: *created → queued → running → waiting → completed*, or *failed* / *cancelled*. "add a task to …", "complete task 3", and "cancel task 2" take the deterministic fast path so the task is actually created/updated (not just acknowledged); the `add_task` / `complete_task` / `cancel_task` tools accept a `TASK-###` or a bare number.
+
+**Wake word.** The default path transcribes each utterance and string-matches "jarvis" (reliable, but gated by STT speed). For a dedicated, near-instant acoustic wake, `pip install openwakeword` and set `JARVIS_WAKE_ENGINE=openwakeword` — it runs openWakeWord's pretrained *hey jarvis* model on the raw audio frames, independent of Whisper, and the following utterance is taken as the command. It's optional and falls back to the text match if the package or model is unavailable; the threshold (`JARVIS_WAKE_THRESHOLD`) is mic-dependent and worth tuning.
+
+---
+
 ## Troubleshooting
 
 | Symptom | Likely cause | Fix |
@@ -307,6 +332,12 @@ Copy `.env.example` → `.env`. Common keys (full comments live in `.env.example
 | `JARVIS_TTS_VOICE` / voice via Settings | Edge neural voices |
 | `JARVIS_WAKE_WORDS` / `JARVIS_WAKE_REQUIRED` | Wake gate |
 | `JARVIS_ALWAYS_LISTEN` | Start mic when a client connects |
+| `JARVIS_FASTPATH` | Deterministic fast path for simple OS commands (default on; `0` forces everything through the agent) |
+| `JARVIS_DEBUG` | Emit a per-turn latency trace (`debug_trace`) to the ops console; also toggleable live from the UI |
+| `JARVIS_CLIENT_GRACE_SEC` | Seconds to keep the mic/tasks alive after the last client drops, so a deck switch doesn't kill them (default 3) |
+| `JARVIS_WAKE_ENGINE` | `text` (default, Whisper + string match) or `openwakeword` (dedicated acoustic engine; needs `pip install openwakeword`) |
+| `JARVIS_WAKE_MODEL` / `JARVIS_WAKE_THRESHOLD` | openWakeWord model (default `hey_jarvis`) and detection threshold (default `0.5`, tune live per mic) |
+| `JARVIS_VOICE_MAX_RECONNECT` | Mic-drop recovery attempts before giving up (default 6) |
 | `JARVIS_EMOTION` / `JARVIS_SARCASM` | Affect layer (`0` disables emotion) |
 | `JARVIS_HOME_CITY` | Pin ambient location |
 | `JARVIS_SHELL_APPROVAL` / `JARVIS_APPROVAL_TOOLS` | UI confirm before privileged tools (default includes `run_command`) |
@@ -414,6 +445,22 @@ venv\Scripts\python -m jarvis.agent_mcp --http 8766 --host 0.0.0.0
 and on the OpenClaw side: `openclaw mcp add jarvis --url http://<pc-ip>:8766/mcp --transport streamable-http --header "Authorization=Bearer <token>" --timeout 180`. The server refuses to start without the token. The JARVIS backend itself stays on loopback; only the bridge port is exposed.
 
 Under the hood the bridge calls `POST /api/ask` (`{"message", "speak", "timeout_s"}` → `{"status", "reply", "tools", "elapsed_s"}`). Unlike `/api/command` it waits for the turn and returns what JARVIS said. Remote turns go through the same dispatch as voice and typed input, so they show up in the HUD, can be barged in on (`status: "interrupted"`), and privileged tools still wait for approval in the UI. `/api/ask` accepts loopback/trusted-origin callers, or only a matching bearer once `JARVIS_AGENT_TOKEN` is set.
+
+## Telegram bot (direct)
+
+The direct Telegram bridge polls Telegram from this PC and forwards private messages to the running JARVIS backend at `127.0.0.1:8000/api/ask`. It does not require a webhook, public URL, or inbound port. The PC, JARVIS backend, and bridge process must remain running.
+
+Create a bot with @BotFather and keep its token private. Install the isolated bridge environment and start the interactive launcher:
+
+```powershell
+py -3 -m venv .venv-telegram
+.\.venv-telegram\Scripts\python.exe -m pip install -r requirements-telegram.txt
+.\scripts\start_telegram_bot.ps1
+```
+
+The launcher asks for the bot token without echoing it, the allowed Telegram user ID, and (only if configured by the backend) the matching `JARVIS_AGENT_TOKEN`. On the first run, leave the user ID blank, open a private chat with the bot, and send `/id`. Stop the bridge with Ctrl+C, then launch it again and enter that numeric ID. The bridge rejects non-private chats and every sender outside the ID allowlist. `/start` and `/id` remain available to identify the owner during pairing.
+
+Telegram turns call `/api/ask` with `speak=false`, so replies appear in Telegram without playing desktop audio. The turn uses JARVIS's normal tools and memory. Privileged shell commands still require the existing desktop approval. Do not disable `JARVIS_SHELL_APPROVAL` for Telegram access.
 
 ---
 

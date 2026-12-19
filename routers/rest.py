@@ -19,8 +19,14 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 
-def register(app: FastAPI) -> None:
-    import api as core
+def register(app: FastAPI, core=None) -> None:
+    # `python api.py` runs the backend as `__main__`. Importing `api` here then loads
+    # a second module instance with separate Governor/model state; WebSocket settings
+    # change one instance while Telegram's REST route keeps using the other. The entry
+    # point passes its live module explicitly. Keep the import fallback for callers that
+    # register routes while running the app as `api:app`.
+    if core is None:
+        import api as core
 
     _routing_label = core._routing_label
     _active_model = core._active_model
@@ -107,6 +113,8 @@ def register(app: FastAPI) -> None:
                 for t in core.TOOLS
             ],
             "tasks": core.task_list,
+            "goals": [g for g in core.goal_list if g.get("status", "active") == "active"],
+            "reminders": core._reminders_cache,
             "trace": core.agent_trace[-25:],
             "sys": {
                 "cpu":  round(cpu),
@@ -213,6 +221,13 @@ def register(app: FastAPI) -> None:
             if vid in {v["id"] for v in core.VOICE_OPTIONS}:
                 core._tts_voice = vid
                 core._settings["voice"] = vid
+                # The API is also called by the Settings panel. Update the already
+                # constructed engine as well; changing only _tts_voice left it speaking
+                # the previous (possibly unavailable) voice until the next backend restart.
+                engine = getattr(core, "_tts_engine", None)
+                if engine is not None:
+                    engine.set_voice(vid)
+                    engine.warm()
                 await broadcast({"type": "voice_changed", "voice": vid})
         if "mode" in body:
             mode = (str(body.get("mode") or "")).strip()
@@ -350,6 +365,25 @@ def register(app: FastAPI) -> None:
                               "private": bool(f.get("private")),
                               "source": "extracted" if f.get("source_episode_id") else "manual"}
                              for f in ordered[:lim]]}
+
+
+    @app.get("/api/goals")
+    async def goals_endpoint(include_done: bool = False) -> dict:
+        """The user's goals (future intentions with deadlines). Backend-owned, so this reads
+        the same whichever UI asks. Active-only by default."""
+        gs = core.goal_list if include_done else [g for g in core.goal_list
+                                                  if g.get("status") == "active"]
+        return {"count": len(gs), "goals": gs}
+
+    @app.get("/api/reminders")
+    async def reminders_endpoint() -> dict:
+        """OS-scheduled reminders (survive the app being closed). Queried off the event loop."""
+        import asyncio as _a
+        try:
+            items = await _a.to_thread(core.reminder.list_all)
+        except Exception:
+            items = []
+        return {"count": len(items), "reminders": items}
 
 
     # ── Attachment uploads — images/docs the UI drops into chat ────────────────────

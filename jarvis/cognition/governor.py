@@ -20,6 +20,7 @@ Pure module: no api.py imports. api.py binds rung ids to actual model calls.
 from __future__ import annotations
 
 import math
+import os
 import re
 import time
 from typing import Any
@@ -49,7 +50,7 @@ def _np():
 # latency = wall-clock prior. `requires` gates feasibility; `local` marks on-device.
 RUNGS: list[dict] = [
     {"id": "local_fast", "label": "local · fast",  "kind": "local",   "tier": 0,
-     "quality": 0.46, "energy": 0.45, "latency": 0.55, "requires": "ollama", "local": True},
+     "quality": 0.34, "energy": 0.45, "latency": 0.55, "requires": "ollama", "local": True},
     {"id": "cloud_fast", "label": "cloud · fast",  "kind": "cloud",   "tier": 1,
      "quality": 0.76, "energy": 0.12, "latency": 0.25, "requires": "groq",   "local": False},
     {"id": "local_deep", "label": "local · deep",  "kind": "local",   "tier": 1,
@@ -77,15 +78,26 @@ _LAMBDA_REG = 0.05    # ridge regularization
 
 
 # ── Difficulty estimation (cheap, prompt-only) ───────────────────────────────────
-_CODE_RE = re.compile(r"```|\bdef \b|\bclass \b|\bimport \b|\bfunction\b|[{};]|</?\w+>|\b0x[0-9a-f]+", re.I)
-_MATH_RE = re.compile(r"\$.+?\$|\\frac|\\sum|\b\d+\s*[\+\-\*/\^=]\s*\d+|\bintegral\b|\bderivative\b|\bprove\b|\bsolve\b", re.I)
+_CODE_RE = re.compile(
+    r"```|\bdef \b|\bclass \b|\bimport \b|\bfunction\b|[{};]|</?\w+>|\b0x[0-9a-f]+|"
+    r"\bc\+\+\b|\bc#\b|\brust\b|\bgolang\b|\btypescript\b|\bmutex\b|\bthread[- ]?safe\b|"
+    r"\bbig-?o\b|\bmerge sort\b|\blinked list\b|\bbinary tree\b", re.I)
+_MATH_RE = re.compile(r"\$.+?\$|\\frac|\\sum|\b\d+\s*[\+\-\*/\^=]\s*\d+|\bintegral\b|\bderivative\b|\bprove\b|\bsolve\b|\btheorem\b|\bmatrix\b|\beigen", re.I)
 _TOOL_WORDS = {"search", "news", "today", "latest", "file", "run", "scan", "screen",
                "command", "launch", "remember", "recall", "calculate", "weather", "price", "market"}
 _MULTISTEP_WORDS = {"then", "after", "first", "step", "plan", "design", "compare",
-                    "analyze", "refactor", "debug", "explain why", "trade-off", "architecture"}
+                    "analyze", "refactor", "debug", "explain why", "trade-off", "tradeoff",
+                    "architecture", "architect", "implement", "optimize", "optimise"}
 _HARD_WORDS = {"exploit", "vulnerability", "reverse", "cryptography", "proof", "prove",
                "optimi", "algorithm", "concurren", "lock-free", "race condition",
-               "threat model", "rationale", "distributed", "kernel", "pointer", "throughput"}
+               "threat model", "rationale", "distributed", "kernel", "pointer", "throughput",
+               "thread-safe", "thread safe", "deadlock", "atomic", "semaphore", "complexity",
+               "scalab", "compiler", "data structure", "parallel", "cache"}
+_SHORT_CHAT_RE = re.compile(
+    r"^(?:hi|hello|hey(?: jarvis)?|good morning|good afternoon|good evening|good night|"
+    r"thanks|thank you|yes|no|ok|okay|cool|nice|how are you|what's up|whats up|who are you)[.!? ]*$",
+    re.I,
+)
 
 
 def estimate_difficulty(text: str, history: list[dict] | None = None) -> dict:
@@ -107,8 +119,10 @@ def estimate_difficulty(text: str, history: list[dict] | None = None) -> dict:
         score += 0.16                       # multi-part technical asks compound
     if hard >= 0.5 and (code or mathy):
         score += 0.12                       # hard domain + formal/code => genuinely deep
-    # Very short greetings / acks are trivial regardless.
-    if words <= 3 and not (code or mathy):
+    # Don't classify every short request as trivial: "explain photosynthesis" and
+    # "capital of Japan" need knowledge even though they're only a few words.
+    is_short_chat = bool(_SHORT_CHAT_RE.fullmatch(t))
+    if is_short_chat and not (code or mathy):
         score = min(score, 0.12)
     score = max(0.0, min(1.0, score))
     return {
@@ -280,11 +294,62 @@ class GovernorState:
         }
 
 
+# Difficulty at/above which a request is genuinely "deep" (multi-step technical work, hard
+# domain + code/math). Below it, the fast tier answers — a definition like "what is a
+# perceptron" scores ~0.01 and must never leave the fast tier.
+DEEP_DIFFICULTY = float(os.environ.get("JARVIS_DEEP_DIFFICULTY", "0.5"))
+
+
+def _is_deep(diff: dict) -> bool:
+    f = diff.get("factors") or {}
+    if diff.get("score", 0.0) >= DEEP_DIFFICULTY:
+        return True
+    return bool(f.get("hard", 0) >= 0.5 and (f.get("code") or f.get("math")))
+
+
+def _tier_pick(feas: list[dict], diff: dict, mode: str, device: dict) -> dict:
+    """Deterministic, explainable tiering (the router used to subtract a learned bonus of up
+    to ±0.25 from costs that only differ by ~0.03–0.2, so the bandit could push a trivial
+    question onto the slow local 'deep' model or the multi-model council).
+
+      fast cloud for everything ordinary (fastest + strong on this setup: ~0.5 s TTFT),
+      deep cloud only for genuinely hard work, local only when cloud isn't available or
+      the user chose local mode; the council is never picked automatically — it's 3+
+      model calls, so it only runs when explicitly asked ("deliberate", "convene", …)."""
+    ids = {r["id"] for r in feas}
+    deep = _is_deep(diff)
+
+    def first(*order: str) -> dict | None:
+        for rid in order:
+            if rid in ids:
+                return RUNG_BY_ID[rid]
+        return None
+
+    if mode == "local":
+        pick = first("local_deep", "local_fast") if deep else first("local_fast", "local_deep")
+    elif mode == "cloud":
+        pick = first("cloud_deep", "cloud_fast") if deep else first("cloud_fast", "cloud_deep")
+    elif mode == "eco":
+        pick = first("cloud_fast", "local_fast", "cloud_deep", "local_deep")
+    else:  # auto
+        if deep:
+            pick = first("cloud_deep", "cloud_fast", "local_deep", "local_fast")
+        else:
+            # A tiny local model is fine for small talk but not for real questions.
+            small_talk = bool(_SHORT_CHAT_RE.fullmatch(diff.get("_text", "")))
+            pick = first("cloud_fast", *(("local_fast",) if small_talk else ()),
+                         "local_deep", "local_fast", "cloud_deep")
+    if pick is None:
+        pick = next((r for r in feas if r["id"] != "council"), feas[0])
+    return pick
+
+
 def decide(text: str, history: list[dict] | None, device: dict,
            available: set[str], state: GovernorState, decision_id: str) -> dict:
     """Choose a rung. Returns a Decision dict (also appended to state.log)."""
     mode = state.mode
     diff = estimate_difficulty(text, history)
+    diff["_text"] = (text or "").strip()
     feas = feasible_rungs(available, device, mode)
     if not feas:
         pool = RUNGS
@@ -312,7 +377,11 @@ def decide(text: str, history: list[dict] | None, device: dict,
 
     lam = lambda_eff(device, mode)
     x = _feature_vector(diff["score"], device)
-    min_q = 0.35 + 0.60 * diff["score"]       # quality bar implied by difficulty
+    # The smallest local rung is often a 1–2B model (on this machine, a tiny coder
+    # model). Keep it for acknowledgements, but route real questions to a stronger
+    # available model instead of treating their low heuristic difficulty as proof
+    # that the small model will answer accurately.
+    min_q = 0.30 if _SHORT_CHAT_RE.fullmatch((text or "").strip()) else 0.35 + 0.60 * diff["score"]
 
     def _cost(r: dict) -> float:
         # Energy + learned latency (EWMA from this machine), minus bandit bonus.
@@ -320,16 +389,7 @@ def decide(text: str, history: list[dict] | None, device: dict,
         lat = learned if learned is not None else r["latency"]
         return lam * r["energy"] + _MU * lat - state._bonus(r["id"], x)
 
-    adequate = [r for r in feas if r["quality"] >= min_q]
-    if mode == "cloud":
-        best = max(feas, key=lambda r: r["quality"] + 0.3 * state._bonus(r["id"], x))
-    elif (diff["score"] >= 0.85 and _on_ac(device) and mode == "auto"
-          and any(r["id"] == "council" for r in feas)):
-        best = RUNG_BY_ID["council"]          # hardest asks on a healthy machine convene the panel
-    elif adequate:
-        best = min(adequate, key=_cost)        # cheapest rung that clears the bar
-    else:
-        best = max(feas, key=lambda r: r["quality"] + 0.3 * state._bonus(r["id"], x))
+    best = _tier_pick(feas, diff, mode, device)
 
     # Scored list for the UI: net = quality - cost (higher is better).
     scored = sorted(((round(r["quality"] - _cost(r), 3), r) for r in feas),
