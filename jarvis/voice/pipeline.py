@@ -40,6 +40,10 @@ from .vad import FRAME, SileroVAD
 
 log = logging.getLogger("jarvis")
 
+# Seconds the mic ignores speech after JARVIS stops talking, so the room echo of its own
+# voice can't start a turn. Backend playback timing is exact, so a short tail is enough.
+TTS_TAIL_COOLDOWN = float(os.environ.get("JARVIS_TTS_TAIL_COOLDOWN", "0.12"))
+
 OFF, WAITING, LISTENING, HEARING, TRANSCRIBING, PROCESSING, SPEAKING, CONVERSATION = (
     "off", "waiting", "listening", "hearing", "transcribing", "processing", "speaking",
     "conversation")
@@ -155,7 +159,7 @@ class VoicePipeline:
     def tts_ended(self) -> None:
         with self._lock:
             self._speaking = False
-            self._ignore_until = time.time() + 0.25        # let the room echo die down
+            self._ignore_until = time.time() + TTS_TAIL_COOLDOWN   # let the room echo die down
             if self.state == OFF:
                 return
             if self._turn_active:
